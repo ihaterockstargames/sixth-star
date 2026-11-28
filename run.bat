@@ -39,7 +39,7 @@ if exist "%USERPROFILE%\.cargo\bin" set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
 if /i "%MODE%"=="help" goto :help
 if /i "%MODE%"=="-h" goto :help
 if /i "%MODE%"=="/?" goto :help
-for %%m in (run nobuild check pipelines doctor rebar selftest tests membench vkbench dxr-proto vkrt) do if /i "%MODE%"=="%%m" goto :known
+for %%m in (run nobuild check pipelines shaders doctor rebar selftest tests membench vkbench dxr-proto vkrt) do if /i "%MODE%"=="%%m" goto :known
 echo [run] unknown command "%MODE%"
 set "RC=2"
 goto :help
@@ -296,6 +296,30 @@ if /i "%MODE%"=="doctor" (
     call :say "doctor    settings and dependencies look usable"
     goto :end
 )
+
+rem ---- another runtime, for an A/B (RUNTIME_EXE; ab.bat's vicetay) ----------------
+rem  RUNTIME_EXE names another build of the same lineage (VIctory's command
+rem  line: run EXE --console C --execute; shaders --if-needed DIR). Nothing
+rem  is built, and the same settings file, title and log place are used.
+if not defined RUNTIME_EXE goto :own_runtime
+if not exist "%RUNTIME_EXE%" (
+    call :say "ERROR     RUNTIME_EXE does not exist: %RUNTIME_EXE%"
+    set "RC=1"
+    goto :end
+)
+set "BIN=%RUNTIME_EXE%"
+set "SIXTH_PROGRAM=%BIN%"
+if /i "%MODE%"=="shaders" (
+    call :say "shaders   translated ahead by %BIN% (resumes; done once per cache)"
+    set "SIXTH_ARGS=shaders|--if-needed|%GAME_DIR%"
+) else (
+    call :say "starting  the title with %BIN%; the frame line (fps, ms/frame) is in the log"
+    set "SIXTH_ARGS=run|%TITLE_PATH%|--console|%CONSOLE%|--execute"
+)
+call :tee
+call :say "finished  exit code %RC%"
+goto :end
+:own_runtime
 
 rem ---- build (cargo only rebuilds what changed) ----------------------------------
 if /i "%MODE%"=="nobuild" goto :built

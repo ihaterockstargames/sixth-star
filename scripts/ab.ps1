@@ -59,6 +59,14 @@
 #   nonote         VICTORY_BACK_NOTE=0 (copy-back pages copied again, as before bb57383)
 #   relay          VICTORY_RELAY=1 (asynchronous copy-back; experimental)
 #   late<N>        VICTORY_LATE_WAIT=<N> (submissions in flight; experimental)
+#   vicetay        another runtime of the same lineage, Vice-Tay (TaynanGT/Vice-Tay,
+#                  GPL-3.0-or-later), built unchanged in vendor\vt-target beside this repository
+#                  (or VICETAY_EXE), on Series S with the settings its own launcher
+#                  (scripts\play.ps1, -Machine auto) picks for an 8-core CPU and an
+#                  NVIDIA card of 8 GB, its own shader cache (victory-cache-vicetay
+#                  next to the settings file), and its shaders translated ahead
+#                  before the timed run, as its launcher does. The same title,
+#                  scene and frame line as the others: an A/B of the two runtimes.
 #   name:VAR=v;VAR=v  anything else, named
 #
 # Your run.config.bat is never changed: each run gets a small settings file
@@ -136,6 +144,22 @@ function Get-Overrides([string]$name) {
         '^keepsnap$' { return [ordered]@{ VICTORY_KEEP_SNAPSHOTS = '1' } }
         '^relay$' { return [ordered]@{ VICTORY_RELAY = '1' } }
         '^late(\d)$' { return [ordered]@{ VICTORY_LATE_WAIT = $Matches[1] } }
+        '^vicetay$' {
+            $exe = if ($env:VICETAY_EXE) { $env:VICETAY_EXE } else { Join-Path (Split-Path -Parent $repo) 'vendor\vt-target\release\victory.exe' }
+            # scripts\play.ps1 of Vice-Tay fe7c6e5: its base settings, then what
+            # -Machine auto adds for eight cores (8 / 6 / 4 threads, 3 pipeline
+            # workers) and a card under 10 GB (nothing more), outside -Safe.
+            return [ordered]@{
+                RUNTIME_EXE = $exe; CONSOLE = 'series-s'
+                VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
+                VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
+                VICTORY_TITLE_PRIORITIES = '0'; VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'; VICTORY_D3D12_DRED = 'faults'
+                VICTORY_THIN_THREADS = '8'; VICTORY_UNDER_THREADS = '6'; VICTORY_LAND_THREADS = '4'
+                VICTORY_MAP_THREADS = 'auto'; VICTORY_PLACED_ORDER = '1'; VICTORY_PLACED_FILL_REDIRECT = '1'
+                VICTORY_PIPELINE_WORKERS = '3'
+                VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_UPLOAD_AHEAD = '1'; VICTORY_INDIRECT_BATCH = '2'
+            }
+        }
         '^[A-Za-z0-9_-]+:(.+)$' {
             $o = [ordered]@{}
             foreach ($pair in ($Matches[1] -split ';')) {
@@ -580,11 +604,23 @@ try {
         foreach ($v in @('VICTORY_HOT_WINDOWS_MB', 'VICTORY_RESIDENCY', 'VICTORY_PROMOTE', 'VICTORY_RELAY', 'VICTORY_LATE_WAIT',
                 'VICTORY_CARD_BUFFERS_MIN_MB', 'VICTORY_CARD_BUFFERS_MB', 'VICTORY_WIDE_REFRESH', 'VICTORY_WIDE_FILLS', 'VICTORY_KEEP_SNAPSHOTS', 'VICTORY_BACK_NOTE',
                 'VICTORY_TEXTURE_FROM_COPY', 'VICTORY_PLAIN_COPY', 'VICTORY_WATCHED_ALLOC', 'VICTORY_HOT_SKIP', 'CONSOLE', 'VICTORY_FFX_SIMPLE',
-                'VICTORY_RT_MISS', 'RT_MISS')) {
+                'VICTORY_RT_MISS', 'RT_MISS', 'RUNTIME_EXE')) {
             if (-not $over.Contains($v)) { $lines += "set `"$v=`"" }
         }
         foreach ($k in $over.Keys) { $lines += "set `"$k=$($over[$k])`"" }
+        if ($over.Contains('RUNTIME_EXE')) {
+            # Its own shader cache: the two runtimes' entries are not the same.
+            $lines += "set `"CACHE_DIR=$(Join-Path $configDir 'victory-cache-vicetay')`""
+        }
         [IO.File]::WriteAllLines($wrapper, $lines, (New-Object Text.ASCIIEncoding))
+        if ($over.Contains('RUNTIME_EXE')) {
+            if (-not (Test-Path $over['RUNTIME_EXE'])) { throw "no build of the other runtime: $($over['RUNTIME_EXE'])" }
+            Write-Host "[ab] $name`: shaders translated ahead by $($over['RUNTIME_EXE']) (not timed; resumes)"
+            $env:SIXTH_CONFIG = $wrapper
+            $env:NOPAUSE = '1'
+            $s = Start-Process -FilePath $env:ComSpec -ArgumentList '/c', "`"$runBat`" shaders" -PassThru -NoNewWindow -Wait
+            Write-Host "[ab] $name`: shaders step ended with exit code $($s.ExitCode)"
+        }
         Write-Host ''
         Write-Host "[ab] ---- $name ($(if ($over.Count) { ($over.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ' } else { 'defaults' })) ----"
         $env:SIXTH_CONFIG = $wrapper
