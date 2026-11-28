@@ -446,6 +446,24 @@ Cycle 43, 2026-11-28 (interactive session):
   right, 9 of 9 pictures right, no cost changed by 10% or more against
   cycle 42. Defaults unchanged.
 
+Cycle 44, 2026-11-28 (interactive session):
+
+- `393aa6a`: the copy-back of copies in the card's memory compares, flags
+  and fetches pieces of 4 KiB instead of 64 KiB, and after the merge notes
+  whole compared ranges current, so nothing nobody wrote is fetched or sent
+  up to the card again. `copyback_bench` (synthetic, the runtime's own
+  paths; 32 copies of 16 MiB on the card, 512 MiB declared a frame):
+  17.0 -> 7.6 ms with 1% of the pages written, 160.7 -> 47.1 ms with 10%.
+  Default changed. Copies in the PC's memory are unchanged. **Not measured
+  on the title yet.**
+- Cycle 44 (full): every synthetic byte right, 9 of 9 pictures right. One
+  test failed in the full run, an address-space test in `xmem` that passes
+  on its own (two tests reserve top-down at once); not caused by this
+  change. The stand-in title's GPU time per frame read 4.2 against 1.0 ms
+  in cycle 43 in every configuration; an A/B in the same session with the
+  old 64 KiB pieces read the same 4.2-4.3 ms, so the change is not the
+  cause (the PC was locked and the card idling at its lowest clock).
+
 ## Where the frame time goes (2026-11-26, gameplay)
 
 Gameplay, measured by the maintainer from the runner's frame line on 2026-11-26:
@@ -508,6 +526,7 @@ Task Manager figures were not taken for this run.
 | 2026-11-28 | `eb69c65` | `CONSOLE=series-s` runs without the FidelityFX SDK (bilinear upscale, `VICTORY_FFX_SIMPLE=1`); `ab.bat` configurations `seriess`, `seriessbest`; default profile unchanged (`series-x`); 676 tests passed, 8 of 8 pictures right | automated night run, on the stand-in title (no game); the profile's speed on the test title not measured |
 | 2026-11-28 | `9f16e6d` | `VICTORY_RT_MISS=1` / `RT_MISS=1`: ray tracing off (every ray test answers a miss), off by default; `ab.bat` runs `baseline`, `seriess`, `seriessrt`, `seriessrtbest` by default and lists draws not run by reason; the 27 Nov "dropped without a pipeline" counts were nearly all the switched-off ray-tracing builder; cycles 41 and 42 all green, 677 tests passed, 9 of 9 pictures right | automated, on the stand-in title (no game); not measured on the test title |
 | 2026-11-28 | `0c9ae88` | `ab.bat` reports copy-back by the console's memory kind. Read again, the 27 Nov `baseline` compared 431.6 MB a frame for copy-back, 40% of it in write-combined memory, and copied back 33.0 MB (19.8 views of physical pages, 13.0 write-combined); 678 tests passed, 9 of 9 pictures right, defaults unchanged | from the maintainer's 27 Nov logs, read with `ab.ps1 -ParseOnly` (the runner's own counters); the cycle automated, on the stand-in title (no game) |
+| 2026-11-28 | `393aa6a` | copy-back on the card in 4 KiB pieces, whole compared ranges noted current: 17.0 -> 7.6 ms (1% of pages written) and 160.7 -> 47.1 ms (10%) for 512 MiB declared a frame; default changed; not measured on the title | `copyback_bench` (synthetic, the runtime's own paths); cycle 44 on the stand-in title (no game), 9 of 9 pictures right |
 | 2026-11-27 | `e847242` | texture fallback off by default again; the PC's memory on the frame line; `ab.bat` counts gameplay frame lines only | not measured on the title yet |
 | 2026-11-27 | `b5efb43` | stability run (`best` switches): ended by itself after a session of about 6 min (exit code 1), gameplay ~0.2 FPS | from the runner's lines; no error, device removal or panic logged; seen as a crash by the maintainer |
 | 2026-11-27 | `b5efb43` | gameplay ~0.7 FPS (median 1,438.3 ms/frame) with the defaults (fallback on); ~0.9 FPS (1,076.4 ms/frame) with `VICTORY_TEXTURE_FROM_COPY=1` | measured by the maintainer with `ab.bat` (gameplay frame lines only, from 120 s on, one run each); slower than 2026-11-26; no errors, device removals or panics; sometimes missing textures (user-reported) |
