@@ -458,8 +458,8 @@ fn copyback_bench() {
             .expect("pipeline");
         (root, pipeline)
     };
-    println!("| copies | pages written | ms/frame | preparing | on the GPU | copying back |");
-    println!("|---|---|---|---|---|---|");
+    println!("| copies | pages written | ms/frame | preparing | on the GPU | copying back | sent up MB (ranges) | fetched MB (pieces) |");
+    println!("|---|---|---|---|---|---|---|---|");
     for len in [4usize << 20, 16 << 20] {
         for written_permille in [10u32, 100] {
             let count = DECLARED / len;
@@ -485,6 +485,8 @@ fn copyback_bench() {
             let threads = (len as u32 / stride).max(1);
             let mut times = Vec::new();
             let mut split = [0u64; 3];
+            // What went up to the card and came back down (`card_stats`).
+            let mut card = [0u64; 5];
             // `SIXTH_BENCH_HOT_MB`: hot copies move on (the unified rule).
             let hot = std::env::var("SIXTH_BENCH_HOT_MB").ok().and_then(|v| v.parse::<u64>().ok());
             for f in 0..FRAMES {
@@ -513,10 +515,14 @@ fn copyback_bench() {
                 host.execute(&[&list]);
                 let took = began.elapsed().as_secs_f64() * 1e3;
                 let us = crate::host::take_submission_us();
+                let stats = crate::shadow::card_stats();
                 if f >= FRAMES - COUNTED {
                     times.push(took);
                     for k in 0..3 {
                         split[k] += us[k];
+                    }
+                    for k in 0..5 {
+                        card[k] += stats[k];
                     }
                 }
             }
@@ -530,14 +536,18 @@ fn copyback_bench() {
             let carded = crate::shadow::find(buffers[0].1, 256).is_some_and(|c| c.carded());
             let per = |us: u64| us as f64 / 1e3 / COUNTED as f64;
             println!(
-                "| {count} x {} MiB ({}) | {:.0}% | {:.1} | {:.1} | {:.1} | {:.1} |",
+                "| {count} x {} MiB ({}) | {:.0}% | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} ({}) | {:.1} ({}) |",
                 len >> 20,
                 if carded { "card" } else { "PC memory" },
                 f64::from(written_permille) / 10.0,
                 times[times.len() / 2],
                 per(split[0]),
                 per(split[1]),
-                per(split[2])
+                per(split[2]),
+                card[0] as f64 / 1048576.0 / COUNTED as f64,
+                card[1] / COUNTED,
+                card[4] as f64 / 1048576.0 / COUNTED as f64,
+                card[3] / COUNTED
             );
             for b in &buffers {
                 // SAFETY: Release of a title buffer we made.

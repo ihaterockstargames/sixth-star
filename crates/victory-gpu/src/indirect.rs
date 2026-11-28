@@ -723,7 +723,7 @@ void main() {
             return;
         };
         let compare = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("the card compare must compile on WARP");
-        const PIECE: usize = 64 << 10;
+        const PIECE: usize = crate::shadow::CARD_PIECE;
         const PIECES: u32 = 3;
         let size = PIECE * PIECES as usize;
         let (_now, now_ptr, now_gpu) = warp.shared_buffer(size as u64);
@@ -799,14 +799,15 @@ void main() {
         }
         assert_eq!(run(&mut warp, 1), [0, 1, 0]);
         // Restore piece 1, then flip the sign bit of the first u32 in both
-        // lane 0's and lane 32's final 16-byte loads of piece 0 (offsets
-        // 64,512 and 65,024). The asymmetric reduction must not let the pair
-        // cancel out.
+        // lane 0's and lane 32's final 16-byte loads of piece 0 (each lane
+        // strides 1,024 bytes: offsets PIECE - 1,024 and PIECE - 512). The
+        // asymmetric reduction must not let the pair cancel out.
+        let (last0, last32) = (PIECE - 1024 + 3, PIECE - 512 + 3);
         // SAFETY: all offsets are inside the mapped buffer.
         unsafe {
             std::ptr::copy_nonoverlapping(content[PIECE..PIECE + 32].as_ptr(), now_ptr.add(PIECE), 32);
-            now_ptr.add(64_512 + 3).write_volatile(content[64_512 + 3] ^ 0x80);
-            now_ptr.add(65_024 + 3).write_volatile(content[65_024 + 3] ^ 0x80);
+            now_ptr.add(last0).write_volatile(content[last0] ^ 0x80);
+            now_ptr.add(last32).write_volatile(content[last32] ^ 0x80);
         }
         assert_eq!(run(&mut warp, 1), [1, 0, 0]);
     }

@@ -1941,8 +1941,9 @@ unsafe impl Send for CardWork {}
 static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
 
 /// The compare of a declared range of a copy in the card's memory with
-/// its bytes from before, one 64-thread group per 64 KiB piece (cut at
-/// multiples of 64 KiB of title memory, as `Shadow::card_piece` cuts them):
+/// its bytes from before, one 64-thread group per piece of
+/// [`crate::shadow::CARD_PIECE`] bytes (`PIECE_BYTES` here; cut at its
+/// multiples of title memory, as `Shadow::card_piece` cuts them):
 /// each lane strides through the piece 1024 bytes at a time for coalesced
 /// 16-byte loads, then the group reduces the 64 partial hashes in shared
 /// memory. `differs` gets a dword per piece, 1 where a byte differs. The
@@ -1951,6 +1952,7 @@ static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
 /// nothing.
 pub(crate) const CARD_COMPARE: &str = r#"
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1)"
+#define PIECE_BYTES 4096u
 cbuffer Span : register(b0) {
     uint first;    // the first piece
     uint skew;     // where the copy starts in its piece 0
@@ -1972,9 +1974,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     if (idx >= pieces) return;
     uint lane = gtid.x;
     uint piece = first + idx;
-    uint lo = piece * 65536u;
+    uint lo = piece * PIECE_BYTES;
     lo = lo > skew ? lo - skew : 0u;
-    uint hi = min((piece + 1u) * 65536u - skew, size);
+    uint hi = min((piece + 1u) * PIECE_BYTES - skew, size);
     lo = lo & ~15u;
     hi = (hi + 15u) & ~15u;
     uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) ^ (lane * 0x9E3779B9u);
@@ -4237,16 +4239,26 @@ impl Host {
                     *written += count.load(Ordering::Relaxed);
                 }
             } else {
-                // The title's writes so far where pieces are merged, per copy,
-                // so that the pages merged whole are noted current for it
+                // The title's writes so far over each range with pieces to
+                // merge, so that its pages are noted current for the copy
                 // after (`Shadow::back_noted`): else the next refresh copies
-                // the merge back into the copy it came from.
+                // the merge back into the copy it came from, and sends it up
+                // to the card again.
+                //
+                // The whole range, not only the pieces fetched: once they are
+                // merged, every piece of it holds the title's bytes on both
+                // sides of the copy. A piece the compare did not flag was
+                // left as it was by the card (its hash is the one from
+                // before), and a fetched one is merged. Noted by fetched
+                // pieces only, a watch page (64 KiB) holding a piece of the
+                // card's (`CARD_PIECE`) and an unflagged one was never noted,
+                // and went up again whole (`copyback_bench`: 80 MB a frame
+                // with 1% of the pages written, the whole 512 with 10%).
+                let spans: Vec<(usize, usize)> = plan.ranges.iter().map(|r| (r.span.from as usize, r.span.to as usize)).collect();
                 let asked: Vec<Option<Vec<(usize, u64)>>> = (0..plan.ranges.len())
                     .map(|i| {
-                        let mine = pieces.iter().filter(|p| p.0 == i);
-                        let lo = mine.clone().map(|p| p.1).min()?;
-                        let hi = mine.map(|p| p.2).max()?;
-                        plan.ranges[i].shadow.back_ask(lo, hi)
+                        pieces.iter().any(|p| p.0 == i).then_some(())?;
+                        plan.ranges[i].shadow.back_ask(spans[i].0, spans[i].1)
                     })
                     .collect();
                 let mut merged: Vec<Vec<(usize, usize)>> = vec![Vec::new(); plan.ranges.len()];
@@ -4265,7 +4277,7 @@ impl Host {
                     if let Some(before) = before
                         && !merged[i].is_empty()
                     {
-                        plan.ranges[i].shadow.back_noted(&merged[i], before);
+                        plan.ranges[i].shadow.back_noted(&[spans[i]], before);
                     }
                 }
             }
