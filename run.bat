@@ -299,7 +299,8 @@ if /i "%MODE%"=="doctor" (
 
 rem ---- another runtime, for an A/B (RUNTIME_EXE; ab.bat's vicetay) ----------------
 rem  RUNTIME_EXE names another build of the same lineage (VIctory's command
-rem  line: run EXE --console C --execute; shaders --if-needed DIR). Nothing
+rem  line: run EXE --console C --execute; RUNTIME_SHADERS DIR, by default
+rem  shaders --if-needed DIR, "|"-separated like SIXTH_ARGS). Nothing
 rem  is built, and the same settings file, title and log place are used.
 if not defined RUNTIME_EXE goto :own_runtime
 if not exist "%RUNTIME_EXE%" (
@@ -309,9 +310,10 @@ if not exist "%RUNTIME_EXE%" (
 )
 set "BIN=%RUNTIME_EXE%"
 set "SIXTH_PROGRAM=%BIN%"
+if not defined RUNTIME_SHADERS set "RUNTIME_SHADERS=shaders|--if-needed"
 if /i "%MODE%"=="shaders" (
     call :say "shaders   translated ahead by %BIN% (resumes; done once per cache)"
-    set "SIXTH_ARGS=shaders|--if-needed|%GAME_DIR%"
+    set "SIXTH_ARGS=%RUNTIME_SHADERS%|%GAME_DIR%"
 ) else (
     call :say "starting  the title with %BIN%; the frame line (fps, ms/frame) is in the log"
     set "SIXTH_ARGS=run|%TITLE_PATH%|--console|%CONSOLE%|--execute"

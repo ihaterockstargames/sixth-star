@@ -67,6 +67,20 @@
 #                  next to the settings file), and its shaders translated ahead
 #                  before the timed run, as its launcher does. The same title,
 #                  scene and frame line as the others: an A/B of the two runtimes.
+#   victorynv      another runtime of the same lineage, VIctory-NVIDIA
+#                  (trustno1-coder/VIctory-NVIDIA, GPL-3.0, foxhound base), built
+#                  unchanged in vendor\vnv-target beside this repository (or
+#                  VICTORYNV_EXE), on Series S with the generic switches of its
+#                  launcher (scripts\play-foxhound.ps1: no DLSS, no frame
+#                  generation, no frame cap), its own shader cache, and its
+#                  shaders and pipelines made ahead (`preload`, not timed).
+#   victorynvx     victorynv on Series X at a native 2560x1440 (its launcher's
+#                  default without DLSS).
+#                  Title-specific switches of that launcher (passes it leaves
+#                  out, the frame rate the title is told) are not kept here:
+#                  put them in local-settings\ab-<config>.bat beside this
+#                  repository (set VAR=value lines), which every configuration
+#                  calls last if it exists.
 #   name:VAR=v;VAR=v  anything else, named
 #
 # Your run.config.bat is never changed: each run gets a small settings file
@@ -159,6 +173,32 @@ function Get-Overrides([string]$name) {
                 VICTORY_PIPELINE_WORKERS = '3'
                 VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_UPLOAD_AHEAD = '1'; VICTORY_INDIRECT_BATCH = '2'
             }
+        }
+        '^victorynvx?$' {
+            $exe = if ($env:VICTORYNV_EXE) { $env:VICTORYNV_EXE } else { Join-Path (Split-Path -Parent $repo) 'vendor\vnv-target\release\victory.exe' }
+            # scripts\play-foxhound.ps1 of VIctory-NVIDIA d4b5d51, its $settings
+            # without DLSS (no NVIDIA files here) and frame generation, -Fps 1000.
+            $o = [ordered]@{
+                RUNTIME_EXE = $exe; RUNTIME_SHADERS = 'preload'; CONSOLE = $(if ($name -eq 'victorynvx') { 'series-x' } else { 'series-s' })
+                VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
+                VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_CARD_AWAKE = '1'
+                VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
+                VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
+                VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'; VICTORY_SOFT_VIEWS = 'copies'
+                VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '0'
+                VICTORY_TEXTURE_STAGE_MS = '32'; VICTORY_LEVELS_ON_DEMAND = '0'
+                VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '0'; VICTORY_TABLED_REREAD = '1'
+                VICTORY_QUEUE_HOST_TEXTURES = '0'
+                VICTORY_HEAP_SYNC_FIRST = '1'; VICTORY_SYNC_IN_PLACE = '1'; VICTORY_SPANS_QUICK = '1'; VICTORY_SYNC_FINE = '1'
+                VICTORY_HEAP_SYNC_AT_SUBMIT = '1'
+                VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '1'
+                VICTORY_EARLY_DEPTH = '1'; VICTORY_PIPELINE_BOOK = '1'
+                VICTORY_PIPELINE_LOWEST = '0'; VICTORY_PIPELINE_WORKERS = '12'; VICTORY_PIPELINE_SLOW = '0'
+                VICTORY_SLOT_EVICT = '1'; VICTORY_ALLOCATOR_TRIM = '1'; VICTORY_BUDGET_PACK = '1'
+                VICTORY_FRAME_INTERVAL_MS = '0'
+            }
+            if ($name -eq 'victorynvx') { $o.VICTORY_NATIVE_1440P = '1' }
+            return $o
         }
         '^[A-Za-z0-9_-]+:(.+)$' {
             $o = [ordered]@{}
@@ -604,14 +644,17 @@ try {
         foreach ($v in @('VICTORY_HOT_WINDOWS_MB', 'VICTORY_RESIDENCY', 'VICTORY_PROMOTE', 'VICTORY_RELAY', 'VICTORY_LATE_WAIT',
                 'VICTORY_CARD_BUFFERS_MIN_MB', 'VICTORY_CARD_BUFFERS_MB', 'VICTORY_WIDE_REFRESH', 'VICTORY_WIDE_FILLS', 'VICTORY_KEEP_SNAPSHOTS', 'VICTORY_BACK_NOTE',
                 'VICTORY_TEXTURE_FROM_COPY', 'VICTORY_PLAIN_COPY', 'VICTORY_WATCHED_ALLOC', 'VICTORY_HOT_SKIP', 'CONSOLE', 'VICTORY_FFX_SIMPLE',
-                'VICTORY_RT_MISS', 'RT_MISS', 'RUNTIME_EXE')) {
+                'VICTORY_RT_MISS', 'RT_MISS', 'RUNTIME_EXE', 'RUNTIME_SHADERS')) {
             if (-not $over.Contains($v)) { $lines += "set `"$v=`"" }
         }
         foreach ($k in $over.Keys) { $lines += "set `"$k=$($over[$k])`"" }
         if ($over.Contains('RUNTIME_EXE')) {
             # Its own shader cache: the two runtimes' entries are not the same.
-            $lines += "set `"CACHE_DIR=$(Join-Path $configDir 'victory-cache-vicetay')`""
+            $lines += "set `"CACHE_DIR=$(Join-Path $configDir "victory-cache-$(($name -replace 'x$', ''))")`""
         }
+        # Title-specific switches stay outside git (see the top of this file).
+        $local = Join-Path (Split-Path -Parent $repo) "local-settings\ab-$name.bat"
+        if (Test-Path -LiteralPath $local) { $lines += "call `"$local`"" }
         [IO.File]::WriteAllLines($wrapper, $lines, (New-Object Text.ASCIIEncoding))
         if ($over.Contains('RUNTIME_EXE')) {
             if (-not (Test-Path $over['RUNTIME_EXE'])) { throw "no build of the other runtime: $($over['RUNTIME_EXE'])" }
@@ -637,7 +680,9 @@ try {
         $stopped = -not $p.HasExited
         if (-not $p.HasExited) {
             Write-Host "[ab] $name`: time is up, stopping the run"
-            Get-Process sixth-star -ErrorAction SilentlyContinue | Where-Object { $_.StartTime -ge $started } | Stop-Process -Force
+            # The program the run started: ours, or another runtime's (RUNTIME_EXE).
+            $prog = if ($over.Contains('RUNTIME_EXE')) { [IO.Path]::GetFileNameWithoutExtension($over['RUNTIME_EXE']) } else { 'sixth-star' }
+            Get-Process $prog -ErrorAction SilentlyContinue | Where-Object { $_.StartTime -ge $started } | Stop-Process -Force
             $null = $p.WaitForExit(30000)
         } else {
             Write-Host "[ab] $name`: the run ended by itself after $([int]$ran) s (exit code $($p.ExitCode))"
