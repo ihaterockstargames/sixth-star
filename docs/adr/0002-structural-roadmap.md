@@ -89,6 +89,22 @@ Each item lists: what work it eliminates, which legacy parts become unnecessary,
 
 **Measured 2026-11-28 (stand-in title, `d130c10`).** `VICTORY_HOT_SKIP=1` is that step: a range found wholly written in two askings in a row is answered "all written" for 8 askings without the kernel, then asked again (the first answer after the skips holds all their writes and is not judged). The answer is a superset, so it cannot miss a write. With whole buffers and `VICTORY_WATCHED_ALLOC=1`, the write watch fell from 8 askings and 0.35 ms to 2 askings and 0.08 ms a frame, CPU preparing 3.3 -> 3.0 ms (two runs), the stand-in's frame 15.8 -> 12.0 ms; with 10% rewritten nothing changed (0.3 ms). Both switches stay off by default: whole buffers still cost 3.0 ms against 2.6 without the watch, and the gap is in the copies themselves (2.8-2.9 ms for the same 24.6 MB against 2.6 ms; already one piece per run of written pages, so the cause is still to be found, perhaps the memory of the watched reservations).
 
+**Measured 2026-11-28 (`copyback_bench`, the host's own paths; default changed).** The copy-back of copies in the card's memory had two costs that did not scale with what shaders wrote.
+
+1. **Pieces of 64 KiB.** The compare on the card flags a piece when any byte in it changed, and a flagged piece is fetched whole over the bus. Shaders that write sparsely flag nearly every piece. The compare now has its own unit, `CARD_PIECE`, of 4 KiB. The CPU-side compare keeps 64 KiB.
+2. **Noting after the merge.** A merge noted only the fetched pieces current. A watch page (64 KiB) holding a fetched piece and one the compare did not flag was never noted, so the next refresh sent it up to the card again, whole. It now notes every compared range whole, after asking the watch over that whole range. Every piece of the range holds the title's bytes on both sides: unflagged pieces kept their hash from before, and flagged ones were merged.
+
+32 copies of 16 MiB, all declared each frame (512 MiB), one dword written every 400 KiB (1% of the pages) or 40 KiB (10%); ms a frame (sent up to the card, fetched):
+
+| | 1% | 10% |
+|---|---|---|
+| before (64 KiB pieces) | 17.0 (0 MB, 80 MB) | 160.7 (191 MB, 512 MB) |
+| 4 KiB pieces, old noting | 22.0 | 127.7 (preparing 4.9 -> 61.8 ms: 512 MB sent up again) |
+| 16 KiB pieces, new noting | 9.9 (0, 20 MB) | 76.0 (0, 205 MB) |
+| **4 KiB pieces, new noting (default)** | **7.6 (0, 5 MB)** | **47.1 (0, 51 MB)** |
+
+At 10% that is 3.4 times faster. The copies in the PC's memory are not touched: 128 copies of 4 MiB still cost 137 ms (1%) and 209 ms (10%), 69 ms of it the snapshot at submission. This removes no comparing: every declared byte is still hashed on the card. What it removes is fetching and re-sending bytes nobody wrote. On the test title the census counted 431.6 MB compared and 33.0 MB copied back a frame; how much of that went through the card is not measured yet.
+
 **Default since 2026-11-27 (`ae1ceaf`).** The fills have their own switch, `VICTORY_WIDE_FILLS` (`6334ca1`), and are on by default; `VICTORY_WIDE_FILLS=0` turns them off. `VICTORY_WIDE_REFRESH` (the refreshes) stays off. Stand-in title, CPU preparing, `baseline` against `fills`: 16 copies 3.8 -> 2.6 and 3.9 -> 2.6 ms, 8 copies 2.0 -> 1.4 ms, 2 copies 0.5 -> 0.4 ms. With the new default against `nofills`: 8 copies 1.4 against 2.1 ms, 16 copies 2.7 against 4.2 ms. GPU work and picture unchanged; fills of less than 2 MiB in all stay on the submitting thread. Not measured on the test title yet.
 
 **Synthetic regression tests.**
