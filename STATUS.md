@@ -1,6 +1,6 @@
 # Sixth Star — test status
 
-Last updated: 2026-11-28
+Last updated: 2026-11-29 (the experimental runtime measured on the test title: 16.9 FPS gameplay; see History)
 Build measured: `b5efb43`. Defaults changed since: `e847242` (texture fallback off again) and `ae1ceaf` (wide fills on), see Settings; neither is measured on the title yet
 Binary: sixth-star.exe
 
@@ -531,6 +531,8 @@ Task Manager figures were not taken for this run.
 | 2026-11-27 | `b5efb43` | stability run (`best` switches): ended by itself after a session of about 6 min (exit code 1), gameplay ~0.2 FPS | from the runner's lines; no error, device removal or panic logged; seen as a crash by the maintainer |
 | 2026-11-27 | `b5efb43` | gameplay ~0.7 FPS (median 1,438.3 ms/frame) with the defaults (fallback on); ~0.9 FPS (1,076.4 ms/frame) with `VICTORY_TEXTURE_FROM_COPY=1` | measured by the maintainer with `ab.bat` (gameplay frame lines only, from 120 s on, one run each); slower than 2026-11-26; no errors, device removals or panics; sometimes missing textures (user-reported) |
 | 2026-11-26 | `3bc7b56` | intro cutscene 21.5–23.0 FPS, then the picture froze | measured by the maintainer from the runner's frame line on 2026-11-26: ~27 ms CPU preparing, ~11 ms GPU, GPU ~25% busy (CPU-bound); flickering, missing character textures and a slow start-up observed by the maintainer |
+| 2026-11-29 | `exp/vnv-runtime` (`1c072d4`) | **gameplay 16.90 FPS (59.0 ms/frame)**, median of 29 frame lines with at least 200 draws (4,592 draws/frame) from 120 s; a 5-minute session stopped by the script, no crash; CPU preparing 41.1 ms (copies 21.4), copying back 15.6 ms (21.6 MB), GPU fence wait 1.5 ms, 316 draws/frame not run, worst frame line 5,052.6 ms; picture lit and textured in the opening part, frame drops while moving | measured by the maintainer with `ab.bat` (Series S, no frame generation); RTX 3070 8 GB, Ryzen 7 5800X, 32 GB |
+| 2026-11-29 | `main` (`5d2c38f`) | gameplay 1.80 FPS (541.5 ms/frame), 4,157 draws/frame, 458 draws/frame not run (most: the ray-tracing builder off); a 4-minute session, no crash; washed-out then dark, banded picture; system commit 48.9 of 51.0 GiB | measured by the maintainer with `ab.bat`, same machine and day |
 
 ## Notes
 

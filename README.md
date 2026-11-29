@@ -59,16 +59,21 @@ The title is loaded as a normal Windows PE image. Every import is resolved in th
 
 ### Current results on the test title
 
+Two runtimes, measured on the same machine on 2026-11-29 with `ab.bat` (rendered frames only, no frame generation, no upscaler from NVIDIA or AMD; gameplay = frame lines with 200 or more draws, from 120 s into the run, median):
+
+| | Experimental runtime ([`exp/vnv-runtime`](https://github.com/ihaterockstargames/sixth-star/tree/exp/vnv-runtime)) | Main runtime (`main`) |
+|---|---|---|
+| Stage | **In the world**, the player in control; **not playable yet** (below 20 FPS) | In the world; not playable |
+| Gameplay frame rate | **16.9 FPS** (59.0 ms/frame), 4,592 draws/frame | 1.8 FPS (541.5 ms/frame), 4,157 draws/frame |
+| Picture | lit scenes, faces and textures right in the opening part; frame drops when the camera moves | washed-out or dark, banded lighting |
+| Stability | a 5-minute session ended by the script, no crash; an earlier run crashed after 93 s while loading (system commit nearly exhausted; fixed in `exp/vnv-runtime` by holding pipeline compiles back when commit runs short) | a 4-minute session, no crash |
+| What limits it | the CPU: preparing the console's command lists 41.1 ms/frame (21.4 ms of it copies), copying GPU writes back 15.6 ms; the GPU waits only 1.5 ms. Worst frame 5.05 s while new pipelines and textures are made | CPU preparation, GPU and copy-back one after the other; texture memory past the 8 GB card's budget |
+
 | | |
 |---|---|
-| Stage | **In the world** (gameplay reached), **not playable yet** |
 | Test machine | NVIDIA GeForce RTX 3070 8 GB (driver 610.88, Resizable BAR on), AMD Ryzen 7 5800X, 32 GB RAM, Windows 11 Pro 26100, 1920x1080 output, Series S profile |
-| Gameplay frame rate | **4.59 FPS** (217.9 ms/frame) measured on 2026-11-26; **~0.7 FPS** on 2026-11-27 with a texture fallback since turned off. Rendered frames only, no frame generation, measured by the maintainer with `ab.bat` |
-| Menus, intro cutscene | ~30 FPS in menus (approximate); intro cutscene 21.5–23.0 FPS (2026-11-26) |
-| Stability | not measured: the longest recorded session ended after about 6 minutes |
-| Picture | experimental: a flickering intro, textures missing at times |
-| What limits it | in gameplay, CPU preparation of the console's command lists, the GPU, and copying GPU writes back to title memory, one after the other; texture memory spilling past the 8 GB card's budget |
-| Next build to measure | branch [`exp/vnv-runtime`](https://github.com/ihaterockstargames/sixth-star/tree/exp/vnv-runtime): a second runtime on the VIctory-NVIDIA / foxhound base, generic parts only, with fewer bytes copied per frame. Measured on a stand-in title and in tests only, **not on the test title yet** |
+| The experimental runtime | the VIctory-NVIDIA / foxhound runtime (GPL-3.0; credits in its `docs/credits-runtime.md`) with every title-specific part taken out and Sixth Star's own work on top: write-watched big allocations, copy sources read from host copies, targeted fence waits, a complete shader-cache key, a package layout (`run --package`) and the commit guard. Title-specific shader lists, where needed, stay in the user's local settings |
+| Earlier results | main runtime: 4.59 FPS on 2026-11-26 and ~0.7 FPS on 2026-11-27 (see STATUS.md) |
 
 Every figure above was measured on this one machine. Nothing here was measured by anyone else. Full report, settings and history: [STATUS.md](STATUS.md).
 
