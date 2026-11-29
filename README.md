@@ -77,6 +77,18 @@ Two runtimes, measured on the same machine on 2026-11-29 with `ab.bat` (rendered
 
 What was found on this machine, and what is left before 30 FPS: [docs/findings-rtx3070.md](docs/findings-rtx3070.md).
 
+#### Running the experimental runtime
+
+```powershell
+git clone -b exp/vnv-runtime https://github.com/ihaterockstargames/sixth-star sixth-star-exp
+cd sixth-star-exp
+cargo build --release -p victory
+```
+
+That gives `target\release\sixth-star.exe`. With `main`'s launcher, set `RUNTIME_EXE` to it in your `run.config.bat`, or measure it the way the figures above were measured: `ab.bat -Configs victorynv` from a `main` checkout, with `VICTORYNV_EXE` naming the new build (`scripts\ab.ps1` lists every setting it uses: Series S, no frame cap). Directly: `sixth-star.exe run --package <package folder> --console series-s --execute <title executable>`.
+
+What the public code does not hold: lists of one title's shader programs (passes the title's ray tracing leaves without the structures it never builds, baked passes, wave-wide programs). They are read from settings (`VICTORY_LEAVE_OUT`, `VICTORY_DEFRAG_SHADERS`, `VICTORY_BAKE_*_SHADERS`, `VICTORY_WAVE_WIDE_DIGESTS` and others, empty by default), and the measured runs set them from the maintainer's local settings. Without them the runtime runs every pass the title sends.
+
 Every figure above was measured on this one machine. Nothing here was measured by anyone else. Full report, settings and history: [STATUS.md](STATUS.md).
 
 This is a research project, not a finished emulator. Test reports are useful even when they are negative: include the GPU, driver, Windows version and the relevant log lines.
