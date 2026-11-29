@@ -57,9 +57,9 @@ The title is loaded as a normal Windows PE image. Every import is resolved in th
 | DXR | 🟡 Prototype | `apps/dxr-proto` explores ray tracing; not yet a complete title path. |
 | Stability and performance | 🔴 Expect issues | Crashes, missing effects and low frame rates are expected. |
 
-### Current results on the test title
+### Current results: GTA VI (the test title)
 
-At a glance (the experimental runtime, [`exp/vnv-runtime`](https://github.com/ihaterockstargames/sixth-star/tree/exp/vnv-runtime); self-reported, measured by the maintainer on the machine below, from the maintainer's own dump of a current Xbox Series X|S GDK title):
+At a glance (the experimental runtime, [`exp/vnv-runtime`](https://github.com/ihaterockstargames/sixth-star/tree/exp/vnv-runtime); self-reported, measured by the maintainer on the machine below, from the maintainer's own dump of GTA VI for Xbox Series X|S; nothing of the game is in this repository):
 
 | Milestone | State | Evidence |
 |---|---|---|
