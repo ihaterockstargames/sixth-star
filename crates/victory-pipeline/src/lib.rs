@@ -20,4 +20,12 @@ pub trait Converter: Send + Sync {
     /// Bump whenever the output for a given input changes.
     fn version(&self) -> u32;
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>>;
+    /// Whether a failed conversion depends only on the input and the
+    /// version, as its output does (an unsupported input, never an I/O or
+    /// resource error). Then the [`Cache`] keeps the failure as a negative
+    /// entry under the same key and answers the next request for that input
+    /// with the same error, without converting again. Off by default.
+    fn failures_are_final(&self) -> bool {
+        false
+    }
 }

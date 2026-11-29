@@ -1,38 +1,112 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
-/// Loads the title of `layout`, binds it and, with `execute`, runs it.
-/// Returns the title's exit code (0 when not executing).
+#[cfg(any(windows, test))]
+const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
+
+#[cfg(any(windows, test))]
+fn skip_cpu_check(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+#[cfg(any(windows, test))]
+fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()> {
+    if has_avx2 || skip_cpu_check(skip_env) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "this CPU does not support AVX2, which Xbox Series titles require; \
+         set {SKIP_CPU_CHECK_ENV}=1 to bypass this check (for example under CPU emulation such as Intel SDE)"
+    );
+}
+
+/// Pre-flight check before executing title code: Xbox Series binaries are
+/// compiled for Zen 2 and require AVX2.
+#[cfg(windows)]
+fn check_cpu_features() -> Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let has_avx2 = true;
+    let skip = std::env::var(SKIP_CPU_CHECK_ENV).ok();
+    check_cpu_features_with(has_avx2, skip.as_deref())
+}
+
+/// The executable a run was pointed at: the file itself, or, given a folder, the one
+/// executable in it (of several, the one whose name begins with `game`).
+fn title_executable(given: &Path) -> Result<std::path::PathBuf> {
+    if !given.is_dir() {
+        anyhow::ensure!(given.exists(), "{} does not exist: give the title's executable, or the folder it is in", given.display());
+        return Ok(given.to_path_buf());
+    }
+    let mut exes: Vec<std::path::PathBuf> = std::fs::read_dir(given)
+        .with_context(|| format!("listing {}", given.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")))
+        .collect();
+    exes.sort();
+    let game = |p: &std::path::PathBuf| {
+        p.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().starts_with("game"))
+    };
+    if exes.len() > 1 && exes.iter().filter(|p| game(p)).count() == 1 {
+        exes.retain(game);
+    }
+    match exes.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => anyhow::bail!(
+            "{} is a folder with no executable in it: give the title's executable, or the folder it is in",
+            given.display()
+        ),
+        _ => anyhow::bail!("{} is a folder with {} executables in it: give the title's own", given.display(), exes.len()),
+    }
+}
+
 #[cfg(windows)]
 pub fn run(
-    layout: &victory_loader::LaunchLayout,
+    exe: &Path,
     unimplemented: Unimplemented,
     strict: bool,
     execute: bool,
     console: Console,
-) -> Result<i32> {
-    let exe = layout.executable.as_path();
-    for line in layout.describe() {
-        println!("{line}");
-    }
+) -> Result<()> {
     use std::sync::Arc;
     use victory_hle::{HleResolver, HostPolicy};
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    if execute {
+        check_cpu_features()?;
+    }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
+    // DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`): Streamline
+    // is loaded before anything of the title or the host GPU, and fails soft;
+    // where the title renders through its FidelityFX path, DLSS takes its
+    // upscale dispatches over (`victory_hle::modules::fidelityfx`).
+    let mut asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
+    asked.series_s = matches!(console, Console::SeriesS);
+    let available = victory_hle::streamline::init(&asked);
+    // What this card does for frame generation (also on the picture for the first seconds).
+    for (i, line) in victory_hle::streamline::notice_at_start().iter().enumerate() {
+        println!("{}{line}", if i == 0 { "frame gen      " } else { "               " });
+    }
+    if asked.any() {
+        println!(
+            "upscaling      DLSS {}, frame generation {}",
+            if available.dlss { "on" } else if asked.dlss { "asked, not available" } else { "off" },
+            if available.framegen { "on" } else if asked.framegen { "asked, not available" } else { "off" },
+        );
+    }
+    // A folder in place of the executable: the title's executable in it (reading a folder
+    // as a file fails with "Access is denied", which says nothing of the mistake).
+    let found = title_executable(exe)?;
+    let exe = found.as_path();
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = victory_loader::prepare(&original)?;
-    let hash = prepared.original_hash.to_hex();
-    match victory_game::identify(&hash) {
-        Some(build) => println!("build          {} ({hash})", build.label),
-        None => println!("build          unknown ({hash})"),
-    }
-
+    println!("build          {}", prepared.original_hash.to_hex());
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = victory_loader::load(&prepared, &images)?;
@@ -40,6 +114,7 @@ pub fn run(
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
     // physical memory: run 65's memory map).
+    let image_name = prepared.file_name();
     drop(prepared);
     drop(original);
     victory_hle::runtime::set_main_image(image.base());
@@ -55,12 +130,11 @@ pub fn run(
         HostPolicy::default()
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
-    // The package (manifest, `G:`) and the DLL search path come from the
-    // layout, no longer all from the executable's folder.
-    let package = layout.package_root.as_path();
-    let search: Vec<&Path> = layout.dll_search.iter().map(PathBuf::as_path).collect();
+    let title_dir = exe.parent().unwrap_or(Path::new("."));
     // A missing manifest leaves id 0 and no storage quota.
-    let title = victory_hle::runtime::Title::from_manifest(&layout.manifest_text());
+    let manifest =
+        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = victory_hle::runtime::Title::from_manifest(&manifest);
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
     println!(
         "title          {:08X}, storage {} ({} MB)",
@@ -69,20 +143,51 @@ pub fn run(
         title.storage_bytes >> 20
     );
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
-    victory_hle::modules::files::mount_at('G', package);
+    victory_hle::modules::files::mount_at('G', title_dir);
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     victory_hle::modules::files::mount_at('T', &temp);
+    // The F1 menu's save sharing, and an import it staged put in place before the title runs.
+    if let Some(data) = storage.parent()
+        && let Some(line) = victory_hle::save_share::start(data, title_dir)
+    {
+        println!("saves          {line}");
+    }
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
     victory_hle::console::set(match console {
         Console::SeriesX => victory_hle::console::Console::SeriesX,
         Console::SeriesS => victory_hle::console::Console::SeriesS,
     });
     println!("console        {}", victory_hle::console::current().name());
-    let dlls = victory_loader::load_title_dlls_in(image.info(), &search, &images, &wanted)?;
+    let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
-        let path = layout.find_dll(name).unwrap_or_else(|| package.join(name));
-        println!("title dll      {name} at {:#x} ({})", dll.base(), path.display());
-        victory_hle::runtime::set_image_path(dll.base(), &path);
+        println!("title dll      {name} at {:#x}", dll.base());
+        victory_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
+    }
+    let imported: Vec<&str> = image
+        .info()
+        .imports
+        .iter()
+        .map(|m| m.dll.as_str())
+        .collect();
+    let mapped: Vec<&str> = dlls.iter().map(|(name, _)| name.as_str()).collect();
+    let absent = absent_title_dlls(&imported, &mapped, &wanted);
+    if !absent.is_empty() {
+        let message = format!(
+            "{} not in {}, and neither the host nor VIctory provides {}: the package is \
+             incomplete; copy every file of the package next to the executable",
+            absent.join(", "),
+            title_dir.display(),
+            if absent.len() == 1 { "it" } else { "them" },
+        );
+        println!("missing dlls   {message}");
+        // None of their imports can be bound, so the title stops at its first
+        // call into one (a title did so during its system start, #930) with
+        // nothing saying why. Stubs only if asked for.
+        if execute && matches!(unimplemented, Unimplemented::Trap) {
+            anyhow::bail!(
+                "the title's own DLLs are missing: {message} (`--unimplemented zero` runs it anyway)"
+            );
+        }
     }
 
     let policy = match unimplemented {
@@ -93,6 +198,10 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    // The title's Bink exports go through the movie skipper when
+    // VICTORY_SKIP_BINK asks for it (bound as before otherwise); beneath
+    // the FidelityFX interposer, which only looks at its own DLL.
+    let with_dlls = victory_hle::modules::bink::SkipMovies { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -109,14 +218,19 @@ pub fn run(
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    // The title's FidelityFX calls go through ours when DLSS or frame
+    // generation is on (bound as before otherwise).
+    let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
+    show(&exe_name, image.bind_imports(&interposed, policy)?);
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped, and nothing of it has run yet.
+        unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
-        return Ok(0);
+        return Ok(());
     }
-    // The title runs in its working directory (default: the package root).
-    std::env::set_current_dir(&layout.working_dir)
-        .with_context(|| format!("entering the working directory {}", layout.working_dir.display()))?;
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
@@ -124,7 +238,7 @@ pub fn run(
     diagnostics(&image, &cfg);
     let late = LateDlls {
         host: resolver.host.clone(),
-        search: layout.dll_search.clone(),
+        title_dir: title_dir.to_owned(),
         cache_dir: images,
         policy,
         mapped: std::sync::Mutex::new(dlls.clone()),
@@ -139,7 +253,7 @@ pub fn run(
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
-    Ok(code as i32)
+    Ok(())
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and
@@ -147,10 +261,10 @@ pub fn run(
 #[cfg(all(windows, feature = "diagnostics"))]
 fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) {
     victory_loader::dump_stacks_on_schedule();
+    victory_loader::profile_on_schedule(victory_hle::frame_phase);
     victory_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
-    upscaler_override(image);
-    ffx_scale(image);
+    poke(image.base(), image.info().size_of_image as usize);
     // Debugging aid: `VICTORY_CRASH_SAVE=<rva>:<len>,...` (hex) writes those
     // title ranges to `crash-<rva>.bin` in the cache dir on a crash.
     let size = image.info().size_of_image as usize;
@@ -170,137 +284,6 @@ fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) 
     );
 }
 
-/// Debugging aid: `VICTORY_UPSCALER=<rva>[,<kind>]` (hex rva, decimal kind,
-/// default 7): the function at <rva> returns the upscaler kind a title picks,
-/// and is patched to return `kind` instead. The rva is title-specific, so it
-/// has no default. The count of direct calls and jumps to the rva is logged;
-/// with none it is the wrong rva for this executable and nothing is patched.
-#[cfg(all(windows, feature = "diagnostics"))]
-fn upscaler_override(image: &victory_loader::LoadedImage) {
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-    const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
-    let Ok(spec) = std::env::var("VICTORY_UPSCALER") else {
-        return;
-    };
-    let (rva, kind) = spec.split_once(',').unwrap_or((&spec, "7"));
-    let rva = usize::from_str_radix(rva.trim().trim_start_matches("0x"), 16);
-    let (Ok(rva), Ok(kind)) = (rva, kind.trim().parse::<u32>()) else {
-        eprintln!("Sixth Star: VICTORY_UPSCALER={spec}: expected <hex rva>[,<kind>]");
-        return;
-    };
-    let base = image.base();
-    let mut calls = 0;
-    for s in &image.info().sections {
-        if s.characteristics & IMAGE_SCN_MEM_EXECUTE == 0 {
-            continue;
-        }
-        let start = s.rva as usize;
-        // SAFETY: an executable section of the mapped image, readable.
-        let code = unsafe {
-            std::slice::from_raw_parts((base + start) as *const u8, s.virtual_size as usize)
-        };
-        for (i, w) in code.windows(5).enumerate() {
-            let rel = i64::from(i32::from_le_bytes([w[1], w[2], w[3], w[4]]));
-            if matches!(w[0], 0xE8 | 0xE9) && (start + i + 5) as i64 + rel == rva as i64 {
-                calls += 1;
-            }
-        }
-    }
-    if calls == 0 || rva + 6 > image.info().size_of_image as usize {
-        eprintln!(
-            "Sixth Star: upscaler picker at title+{rva:#x} not patched: no direct call to it (wrong rva?)"
-        );
-        return;
-    }
-    let mut stub = [0xB8, 0, 0, 0, 0, 0xC3]; // mov eax, kind; ret
-    stub[1..5].copy_from_slice(&kind.to_le_bytes());
-    let at = (base + rva) as *mut u8;
-    let mut old = 0;
-    // SAFETY: six bytes at a function entry inside the image; no title code
-    // runs yet.
-    unsafe {
-        VirtualProtect(at.cast(), stub.len(), PAGE_EXECUTE_READWRITE, &mut old);
-        at.copy_from_nonoverlapping(stub.as_ptr(), stub.len());
-        VirtualProtect(at.cast(), stub.len(), old, &mut old);
-    }
-    eprintln!("Sixth Star: upscaler picker at title+{rva:#x} returns {kind} ({calls} direct calls)");
-}
-
-/// Debugging aid: `VICTORY_FFX_SCALE=<scale>,<hex rva>` sets the render
-/// scale of a title's FidelityFX path (0.5: 1080p for a 4K output, 0.6667:
-/// 1440p). The rva is title-specific and required: the scale loads of the
-/// method at <rva> (`vmovss xmm0, [rip+d]`, both of them) are pointed at our
-/// constant, kept in the padding after the method; with other code there,
-/// nothing is patched.
-#[cfg(all(windows, feature = "diagnostics"))]
-fn ffx_scale(image: &victory_loader::LoadedImage) {
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-    let Ok(spec) = std::env::var("VICTORY_FFX_SCALE") else {
-        return;
-    };
-    let Some((scale, rva)) = spec.split_once(',') else {
-        eprintln!("Sixth Star: VICTORY_FFX_SCALE={spec}: expected <scale in (0, 1]>,<hex rva>");
-        return;
-    };
-    let scale = scale
-        .trim()
-        .parse::<f32>()
-        .ok()
-        .filter(|s| *s > 0.0 && *s <= 1.0);
-    let rva = usize::from_str_radix(rva.trim().trim_start_matches("0x"), 16).ok();
-    let (Some(scale), Some(rva)) = (scale, rva) else {
-        eprintln!("Sixth Star: VICTORY_FFX_SCALE={spec}: expected <scale in (0, 1]>,<hex rva>");
-        return;
-    };
-    if rva + FFX_SCALE_SPAN > image.info().size_of_image as usize {
-        eprintln!("Sixth Star: VICTORY_FFX_SCALE: title+{rva:#x} is outside the image");
-        return;
-    }
-    let at = (image.base() + rva) as *mut u8;
-    let mut old = 0;
-    // SAFETY: the method's first bytes and its padding, inside the mapped
-    // image (checked above); no title code runs yet.
-    let patched = unsafe {
-        VirtualProtect(at.cast(), FFX_SCALE_SPAN, PAGE_EXECUTE_READWRITE, &mut old);
-        let patched = patch_ffx_scale(std::slice::from_raw_parts_mut(at, FFX_SCALE_SPAN), scale);
-        VirtualProtect(at.cast(), FFX_SCALE_SPAN, old, &mut old);
-        patched
-    };
-    if patched {
-        eprintln!("Sixth Star: FidelityFX render scale at title+{rva:#x} set to {scale}");
-    } else {
-        eprintln!(
-            "Sixth Star: FidelityFX scale not patched: unexpected code at title+{rva:#x} (wrong rva?)"
-        );
-    }
-}
-
-/// The bytes of the scale method `patch_ffx_scale` reads and writes.
-#[cfg(all(windows, feature = "diagnostics"))]
-const FFX_SCALE_SPAN: usize = 0x68;
-
-/// Points both scale loads of the method `code` starts with
-/// (`vmovss xmm0, [rip+d]` at +0x28 and +0x32) at `scale`, written into the
-/// method's padding at +0x64. False, with nothing written, for other code.
-#[cfg(all(windows, feature = "diagnostics"))]
-fn patch_ffx_scale(code: &mut [u8], scale: f32) -> bool {
-    const LOADS: [usize; 2] = [0x28, 0x32];
-    const SLOT: usize = 0x64;
-    const VMOVSS_RIP: [u8; 4] = [0xC5, 0xFA, 0x10, 0x05];
-    if code.len() < FFX_SCALE_SPAN
-        || LOADS.iter().any(|&l| code[l..l + 4] != VMOVSS_RIP)
-        || code[SLOT..SLOT + 4] != [0xCC; 4]
-    {
-        return false;
-    }
-    code[SLOT..SLOT + 4].copy_from_slice(&scale.to_le_bytes());
-    for l in LOADS {
-        let disp = (SLOT - (l + 8)) as i32;
-        code[l + 4..l + 8].copy_from_slice(&disp.to_le_bytes());
-    }
-    true
-}
-
 /// Debugging aid: `VICTORY_WATCH=<rva>,...` (hex) logs the u32 at each
 /// title+rva whenever it changes, polled every 5 ms (an engine's state, say).
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -311,7 +294,7 @@ fn watch(base: usize, size: usize) {
     let rvas: Vec<usize> = list
         .split(',')
         .filter_map(|r| usize::from_str_radix(r.trim().trim_start_matches("0x"), 16).ok())
-        .filter(|&rva| rva + 4 <= size)
+        .filter(|&rva| rva.checked_add(4).is_some_and(|end| end <= size))
         .collect();
     std::thread::spawn(move || {
         let mut seen = vec![None; rvas.len()];
@@ -320,11 +303,39 @@ fn watch(base: usize, size: usize) {
                 // SAFETY: four bytes inside the mapped image, checked above.
                 let value = unsafe { ((base + rva) as *const u32).read_volatile() };
                 if *seen != Some(value) {
-                    eprintln!("Sixth Star: title+{rva:#x} = {value:#x}");
+                    eprintln!("VIctory: title+{rva:#x} = {value:#x}");
                     *seen = Some(value);
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+}
+
+/// Debugging aid: `VICTORY_POKE=<rva>:<byte>,...` (hex) writes the byte at
+/// each title+rva twice a second. A title that ends itself when its main
+/// loop has not ticked for a while (one did after 30 s) runs on
+/// through slower frames with its tick flag poked. The address must be
+/// writable title data.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn poke(base: usize, size: usize) {
+    let Ok(list) = std::env::var("VICTORY_POKE") else {
+        return;
+    };
+    let hex = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+    let pokes: Vec<(usize, u8)> = list
+        .split(',')
+        .filter_map(|p| p.split_once(':'))
+        .filter_map(|(rva, byte)| Some((hex(rva)?, u8::try_from(hex(byte)?).ok()?)))
+        .filter(|&(rva, _)| rva < size)
+        .collect();
+    std::thread::spawn(move || {
+        loop {
+            for &(rva, byte) in &pokes {
+                // SAFETY: a byte inside the mapped image, checked above.
+                unsafe { ((base + rva) as *mut u8).write_volatile(byte) };
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
         }
     });
 }
@@ -335,13 +346,31 @@ fn title_dll(host: &victory_hle::HostPolicy, dll: &str) -> bool {
     !host.allows(dll) && !victory_hle::registry().iter().any(|m| m.serves(dll))
 }
 
+/// The DLLs among `imported` (the main image's static imports) that must
+/// come from the title's folder (`wanted`) but were not mapped from it:
+/// none of their imports can be bound. Each named once, case ignored.
+#[cfg(any(windows, test))]
+fn absent_title_dlls(
+    imported: &[&str],
+    mapped: &[&str],
+    wanted: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut absent: Vec<String> = Vec::new();
+    for &dll in imported {
+        let known = |list: &[&str]| list.iter().any(|m| m.eq_ignore_ascii_case(dll));
+        if wanted(dll) && !known(mapped) && !absent.iter().any(|a| a.eq_ignore_ascii_case(dll)) {
+            absent.push(dll.to_owned());
+        }
+    }
+    absent
+}
+
 /// Title DLLs the title loads itself (`LoadLibrary`) that nothing imports,
-/// e.g. The title's upscaler behind its FidelityFX loader.
+/// e.g. a title's upscaler behind its FidelityFX loader.
 #[cfg(windows)]
 struct LateDlls {
     host: victory_hle::HostPolicy,
-    /// The layout's DLL search path.
-    search: Vec<std::path::PathBuf>,
+    title_dir: std::path::PathBuf,
     cache_dir: std::path::PathBuf,
     policy: victory_loader::UnimplementedPolicy,
     /// Every title DLL mapped so far, to bind new ones against.
@@ -370,8 +399,12 @@ impl LateDlls {
             let new = {
                 let mut mapped = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
                 let wanted = |dll: &str| title_dll(&self.host, dll) && image_named(dll).is_none();
-                let search: Vec<&Path> = self.search.iter().map(std::path::PathBuf::as_path).collect();
-                let new = victory_loader::load_title_dll_in(file, &search, &self.cache_dir, &wanted)?;
+                let new = victory_loader::load_title_dll(
+                    file,
+                    &self.title_dir,
+                    &self.cache_dir,
+                    &wanted,
+                )?;
                 let hle = victory_hle::HleResolver::new(self.host.clone());
                 let old = victory_loader::WithTitleDlls {
                     inner: &hle,
@@ -381,14 +414,16 @@ impl LateDlls {
                     inner: &old,
                     dlls: &new,
                 };
+                // As at startup: Bink imports of DLLs loaded later too
+                // (VICTORY_SKIP_BINK; bound as before otherwise).
+                let resolver = victory_hle::modules::bink::SkipMovies { inner: &resolver };
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",
                         dll.base()
                     );
                     show(name, dll.bind_imports(&resolver, self.policy)?);
-                    let path = self.search.iter().map(|d| d.join(name)).find(|p| p.is_file()).unwrap_or_else(|| self.search[0].join(name));
-                    set_image_path(dll.base(), &path);
+                    set_image_path(dll.base(), &self.title_dir.join(name));
                 }
                 // Visible before their `DllMain`s run, which may load more.
                 mapped.extend(new.iter().cloned());
@@ -457,31 +492,45 @@ impl LoaderLock {
     }
 }
 
+#[cfg(test)]
+mod absent_tests {
+    use super::absent_title_dlls;
+
+    #[test]
+    fn title_dlls_missing_from_the_folder_are_named_once() {
+        // The host provides kernel32, our runtime d3d12_xs; the rest are the
+        // title's own (#930: the four DLLs beside the executable missing).
+        let wanted = |dll: &str| {
+            !["KERNEL32.dll", "d3d12_xs.dll"]
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(dll))
+        };
+        let imported = [
+            "KERNEL32.dll",
+            "d3d12_xs.dll",
+            "XboxBvhBuilder.dll",
+            "MSVCP140.dll",
+            "Bink2Console.dll",
+            "xboxbvhbuilder.dll",
+        ];
+        let mapped = ["msvcp140.dll"];
+        assert_eq!(
+            absent_title_dlls(&imported, &mapped, &wanted),
+            ["XboxBvhBuilder.dll", "Bink2Console.dll"]
+        );
+    }
+
+    #[test]
+    fn a_complete_package_has_nothing_absent() {
+        let wanted = |dll: &str| dll.starts_with("Title");
+        assert!(absent_title_dlls(&["Title.dll", "Host.dll"], &["TITLE.DLL"], &wanted).is_empty());
+        assert!(absent_title_dlls(&[], &[], &wanted).is_empty());
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use std::sync::{Arc, Mutex};
-
-    #[cfg(feature = "diagnostics")]
-    #[test]
-    fn ffx_scale_points_both_loads_at_the_constant() {
-        // Synthetic code: the two loads, filler, and int3 padding.
-        let mut code = vec![0x90u8; super::FFX_SCALE_SPAN];
-        for at in [0x28, 0x32] {
-            code[at..at + 8].copy_from_slice(&[0xC5, 0xFA, 0x10, 0x05, 1, 2, 3, 4]);
-        }
-        code[0x60..].fill(0xCC);
-        assert!(super::patch_ffx_scale(&mut code, 0.5));
-        assert_eq!(code[0x64..0x68], 0.5f32.to_le_bytes());
-        // Each load's next instruction plus its displacement is the constant.
-        for at in [0x28, 0x32] {
-            let disp = i32::from_le_bytes(code[at + 4..at + 8].try_into().unwrap());
-            assert_eq!(at as i32 + 8 + disp, 0x64);
-        }
-        // Already patched, so no padding left: nothing is written again.
-        let before = code.clone();
-        assert!(!super::patch_ffx_scale(&mut code, 0.25));
-        assert_eq!(code, before);
-    }
 
     #[test]
     fn loader_lock_is_reentrant_and_exclusive() {
@@ -500,9 +549,48 @@ mod tests {
         other.join().unwrap();
         assert_eq!(*order.lock().unwrap(), [1, 2]);
     }
+
+    #[test]
+    fn cpu_feature_check_matches_host() {
+        let skip = std::env::var(super::SKIP_CPU_CHECK_ENV).ok();
+        #[cfg(target_arch = "x86_64")]
+        let expected_ok =
+            std::arch::is_x86_feature_detected!("avx2") || skip.as_deref() == Some("1");
+        #[cfg(not(target_arch = "x86_64"))]
+        let expected_ok = true;
+        assert_eq!(super::check_cpu_features().is_ok(), expected_ok);
+    }
+}
+
+#[cfg(test)]
+mod cpu_check_tests {
+    use super::{SKIP_CPU_CHECK_ENV, check_cpu_features_with};
+
+    #[test]
+    fn avx2_present_passes() {
+        assert!(check_cpu_features_with(true, None).is_ok());
+        assert!(check_cpu_features_with(true, Some("0")).is_ok());
+        assert!(check_cpu_features_with(true, Some("1")).is_ok());
+    }
+
+    #[test]
+    fn avx2_missing_fails_with_clear_error() {
+        for skip in [None, Some(""), Some("0"), Some("true")] {
+            let err = check_cpu_features_with(false, skip).unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("AVX2"), "unexpected error: {msg}");
+            assert!(msg.contains("Xbox Series"), "unexpected error: {msg}");
+            assert!(msg.contains(SKIP_CPU_CHECK_ENV), "unexpected error: {msg}");
+        }
+    }
+
+    #[test]
+    fn skip_env_var_bypasses_missing_avx2() {
+        assert!(check_cpu_features_with(false, Some("1")).is_ok());
+    }
 }
 
 #[cfg(not(windows))]
-pub fn run(_: &victory_loader::LaunchLayout, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<i32> {
+pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<()> {
     anyhow::bail!("running titles requires Windows")
 }

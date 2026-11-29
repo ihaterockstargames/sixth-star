@@ -1,9 +1,11 @@
 //! Translated shaders kept on disk (decision 0003): under the configured
-//! cache folder, keyed by the container's content and by the VIctory build
-//! that translated it (the BLAKE3 of our executable), so a rebuilt
-//! translator never serves an old translation. Entries go through
+//! cache folder, keyed by the container's content and by the translator
+//! (the BLAKE3 of its sources) and its settings, so a changed translator
+//! never serves an old translation. Entries go through
 //! `victory-pipeline`'s content-addressed cache, which writes them
-//! atomically; an entry that does not read back is translated again.
+//! atomically; an entry that does not read back is translated again. A
+//! program that does not translate is kept as a negative entry under the
+//! same key and answered with the same error on the next run.
 //!
 //! The entry is our own encoding of [`HostShader`]: a field added to it
 //! must be added to `encode` and `decode` too (entries of older builds
@@ -24,6 +26,8 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    #[cfg(windows)]
+    crate::pipeline::samplers::use_folder(dir.with_file_name("pipelines"));
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
@@ -37,13 +41,16 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
-/// What identifies this build: the BLAKE3 of our executable file and of
-/// the translation settings it runs with (the loop limit, which a
-/// diagnostics build can change at run time).
-fn build() -> &'static [u8; 32] {
-    static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
-    BUILD.get_or_init(|| {
-        let exe = std::env::current_exe().and_then(std::fs::read);
+/// What identifies a translation beside its container: the translator
+/// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
+/// what it was told of the host. Not our executable: a rebuild of anything
+/// else used to translate every shader again.
+fn build() -> [u8; 32] {
+    // The view heap's null slot differs by host GPU: a translation cached
+    // without the clamp must not be served (`host_settings` below).
+    crate::descriptor::host::probe_view_limit();
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    TOLD.call_once(|| {
         let limit = victory_shader::emit::loop_limit();
         if limit != victory_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::warn!(
@@ -51,69 +58,65 @@ fn build() -> &'static [u8; 32] {
                 "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        if victory_shader::emit::rt_miss() {
-            tracing::warn!(
-                "VICTORY_RT_MISS=1: every ray-tracing node test answers a miss (ray tracing off: no ray-traced shadows, \
-                 reflections or indirect light)"
+        if victory_shader::emit::early_depth() {
+            tracing::info!(
+                "VICTORY_EARLY_DEPTH=1: pixel programs whose console code tests depth before them get the host's early depth-stencil test"
             );
         }
-        match exe {
-            Ok(mut bytes) => {
-                bytes.extend_from_slice(&limit.to_le_bytes());
-                // So is the view heap's null slot (it differs by host GPU):
-                // a translation cached without the clamp must not be served.
-                crate::descriptor::host::probe_view_limit();
-                bytes.extend_from_slice(&victory_shader::emit::view_heap_limit().to_le_bytes());
-                // Which group barriers wait is part of the translation too.
-                bytes.push(victory_shader::emit::group_sync());
-                // So are the switches that pick the form of a wave64 program:
-                // without them here a run with `VICTORY_WAVE_WIDE=0` was
-                // served the translations an earlier run of the same
-                // executable had cached with the switch unset.
-                for name in [
-                    "VICTORY_WAVE_WIDE",
-                    "VICTORY_WAVE_DEEP_SKIPS",
-                    "VICTORY_WAVE_OWN_BITS",
-                    "VICTORY_F16_NEAREST",
-                    "VICTORY_HOST_WAVE",
-                    "VICTORY_PS_HALVES",
-                    "VICTORY_DENORM",
-                    "VICTORY_NAN_GUARD",
-                    // Every ray-tracing node test answers a miss.
-                    "VICTORY_RT_MISS",
-                ] {
-                    bytes.extend_from_slice(name.as_bytes());
-                    bytes.push(b'=');
-                    if let Some(value) = std::env::var_os(name) {
-                        bytes.extend_from_slice(value.as_encoded_bytes());
-                    }
-                    bytes.push(0);
-                }
-                // And which clean-up passes ran over the translated code.
-                bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
-                *blake3::hash(&bytes).as_bytes()
-            }
-            Err(e) => {
-                // Without it no entry can be trusted: a fresh key per run.
-                tracing::warn!(error = %e, "cannot read our executable; shader cache unused");
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default();
-                *blake3::hash(&now.as_nanos().to_le_bytes()).as_bytes()
-            }
-        }
-    })
+    });
+    key(&victory_shader::emit::translation_fingerprint())
+}
+
+/// The cache key of a translator fingerprint ([`build`]): the translator's
+/// BLAKE3 (`build.rs`: its sources, this file's entry encoding, the
+/// dependencies), the fingerprint (every `VICTORY_*` switch named in the
+/// translator's sources, found at build time, so none can be left out of
+/// a hand-kept list, and its settings), and the host settings.
+fn key(fingerprint: &[u8]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(env!("VICTORY_TRANSLATOR").as_bytes());
+    hash.update(&(fingerprint.len() as u64).to_le_bytes());
+    hash.update(fingerprint);
+    for value in victory_shader::emit::host_settings() {
+        hash.update(&value.to_le_bytes());
+    }
+    *hash.finalize().as_bytes()
+}
+
+/// What tells one set of translations from another ([`build`]).
+pub(crate) fn translation() -> [u8; 32] {
+    build()
+}
+
+/// Puts the translation of `container` into the cache before any title asks
+/// for it (`victory shaders`): whether it was there already, or why it does
+/// not translate. The host is opened first, as a run does: what the card
+/// can do decides the form of some programs.
+pub fn precompile(container: &[u8]) -> Result<bool, String> {
+    let _ = crate::host::host();
+    let misses = MISSES.load(Ordering::Relaxed);
+    host_shader(container)?;
+    // (Counts other threads' misses too: the caller only adds them up.)
+    Ok(MISSES.load(Ordering::Relaxed) == misses)
 }
 
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let _cpu = crate::cpuprof::timed(crate::cpuprof::Work::Shaders);
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
-    match CACHE.get() {
-        Some(cache) => cached(cache, build(), container, translate),
+    // (The container's name as run logs give it, for the settings that name programs.)
+    let translate = |c: &[u8]| {
+        let hash = blake3::hash(c).to_hex();
+        victory_shader::emit::with_program(&hash[..16], || victory_shader::emit::translate(c))
+            .map_err(|e| e.to_string())
+    };
+    let shader = match CACHE.get() {
+        Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container),
-    }
+    }?;
+    // Its static samplers into the list every process makes them from.
+    #[cfg(windows)]
+    crate::pipeline::samplers::know(&shader.static_samplers);
+    Ok(shader)
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -135,6 +138,13 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         self.ran.store(true, Ordering::Relaxed);
         let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
         Ok(encode(&shader))
+    }
+    /// A translation fails only for what is in the container (a construct
+    /// the translator does not handle, a damaged program), under the build
+    /// in the key: a known-unsupported program is not put through every
+    /// form of the translation again on the next run.
+    fn failures_are_final(&self) -> bool {
+        true
     }
 }
 
@@ -404,9 +414,19 @@ mod tests {
         assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
         assert_eq!(runs.load(Ordering::Relaxed), 3);
 
-        // Failures are not stored.
-        let fail = |_: &[u8]| Err::<HostShader, _>("unsupported".to_owned());
-        assert!(cached(&cache, &build, b"other", fail).is_err());
+        // Failures are stored too, and come back as the same error without
+        // translating again; under another build the program is tried again.
+        let fails = AtomicU64::new(0);
+        let fail = |_: &[u8]| {
+            fails.fetch_add(1, Ordering::Relaxed);
+            Err::<HostShader, _>("unsupported".to_owned())
+        };
+        let first = cached(&cache, &build, b"other", fail).unwrap_err();
+        assert!(first.ends_with("unsupported"), "{first}");
+        assert_eq!(cached(&cache, &build, b"other", fail), Err(first));
+        assert_eq!(fails.load(Ordering::Relaxed), 1, "the second failure came from disk");
+        assert!(cached(&cache, &[8; 32], b"other", fail).is_err());
+        assert_eq!(fails.load(Ordering::Relaxed), 2);
     }
 
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
@@ -428,5 +448,109 @@ mod tests {
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
         assert_eq!(decode(b"VSH0"), None);
+    }
+
+    /// Every switch the translator reads changes the key, whatever its value,
+    /// including the ones the hand-kept list this key was once made of left
+    /// out (`VICTORY_HDR_CLAMP`, `VICTORY_SAMPLED_MARKS`, ...).
+    #[test]
+    fn every_translator_switch_changes_the_shader_cache_key() {
+        let names: Vec<_> = victory_shader::emit::translation_switches().collect();
+        for name in [
+            // The old list.
+            "VICTORY_WAVE_WIDE",
+            "VICTORY_WAVE_DEEP_SKIPS",
+            "VICTORY_WAVE_OWN_BITS",
+            "VICTORY_WAVE_LOCAL",
+            "VICTORY_LDS_WRITE_ONLY_OK",
+            "VICTORY_F16_NEAREST",
+            "VICTORY_FILTER_3D",
+            "VICTORY_HELPER_OWN",
+            "VICTORY_FIRSTLANE_OWN",
+            "VICTORY_FIRST_HALF",
+            "VICTORY_STRICT_JOINS",
+            "VICTORY_MESH_OUTPUT_STRICT",
+            "VICTORY_BVH_FENCES",
+            "VICTORY_BVH_BOUNDS",
+            "VICTORY_BVH_MISS",
+            "VICTORY_NAN_SCRUB",
+            "VICTORY_THREAD_TICKET",
+            "VICTORY_LDS_LOOP_ATOMICS",
+            "VICTORY_LDS_BOUNDS",
+            "VICTORY_LDS_BOUNDS_EXEMPT",
+            "VICTORY_EARLY_DEPTH",
+            "VICTORY_SHADER_OPT",
+            "VICTORY_SHADER_LOOP_LIMIT",
+            "VICTORY_GROUP_SYNC",
+            "VICTORY_BVH_NO_HIT",
+            "VICTORY_BVH_BUILDER",
+            // What it missed.
+            "VICTORY_HDR_CLAMP",
+            "VICTORY_SAMPLED_MARKS",
+            "VICTORY_LOOPS_WAVE",
+            "VICTORY_HALF_MEET_DIGESTS",
+        ] {
+            assert!(names.contains(&name), "{name} is part of the key");
+        }
+        let base = key(&victory_shader::emit::translation_fingerprint_with(|_| None));
+        let mut seen = std::collections::HashSet::from([base]);
+        for &name in &names {
+            for value in ["", "0", "1", "2"] {
+                let fingerprint =
+                    victory_shader::emit::translation_fingerprint_with(|n| (n == name).then(|| value.into()));
+                assert!(seen.insert(key(&fingerprint)), "{name}={value:?} has a key of its own");
+            }
+        }
+    }
+
+    /// The key a process makes reads the process's environment: a run with
+    /// one of these switches set is not served another run's translations.
+    /// (`VICTORY_BVH_BUILDER=1` is keyed on its own too: `VICTORY_BVH_MISS`
+    /// reads it in the translator.)
+    #[test]
+    fn the_environment_changes_the_shader_cache_key() {
+        const CHILD: &str = "VICTORY_CACHE_KEY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            println!("\ncache-key={}", blake3::Hash::from_bytes(build()));
+            return;
+        }
+        let switches = [
+            "VICTORY_BVH_NO_HIT",
+            "VICTORY_BVH_BUILDER",
+            "VICTORY_HDR_CLAMP",
+            "VICTORY_SAMPLED_MARKS",
+            "VICTORY_LOOPS_WAVE",
+            "VICTORY_HALF_MEET_DIGESTS",
+        ];
+        let key = |set: &[(&str, &str)]| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["the_environment_changes_the_shader_cache_key", "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1");
+            for name in switches {
+                cmd.env_remove(name);
+            }
+            for &(name, value) in set {
+                cmd.env(name, value);
+            }
+            let output = cmd.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .find_map(|line| line.split_once("cache-key=").map(|(_, k)| k.to_owned()))
+                .expect("child printed its cache key")
+        };
+        let default_key = key(&[]);
+        assert_eq!(default_key, key(&[]), "one environment, one key");
+        let mut seen = std::collections::HashSet::from([default_key]);
+        for name in switches {
+            for value in ["0", "1"] {
+                assert!(seen.insert(key(&[(name, value)])), "{name}={value} has a key of its own");
+            }
+        }
+        assert!(
+            seen.insert(key(&[("VICTORY_BVH_NO_HIT", "1"), ("VICTORY_BVH_BUILDER", "1")])),
+            "both BVH switches together have a key of their own"
+        );
     }
 }

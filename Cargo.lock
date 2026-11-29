@@ -304,15 +304,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "membench"
-version = "0.1.0"
-dependencies = [
- "sixth-memory",
- "victory-shader",
- "windows",
-]
-
-[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -694,16 +685,13 @@ dependencies = [
  "blake3",
  "clap",
  "memchr",
- "tracing",
  "victory-core",
- "victory-game",
- "victory-gpu",
+ "victory-formats",
  "victory-hle",
  "victory-loader",
  "victory-pe",
  "victory-shader",
  "walkdir",
- "windows-sys",
 ]
 
 [[package]]
@@ -723,20 +711,11 @@ name = "victory-formats"
 version = "0.1.0"
 
 [[package]]
-name = "victory-game"
-version = "0.1.0"
-dependencies = [
- "memchr",
- "zlib-rs",
-]
-
-[[package]]
 name = "victory-gpu"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
- "sixth-memory",
  "tempfile",
  "tracing",
  "victory-formats",

@@ -5,51 +5,63 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::Result;
-use victory_game::sgd5;
 use victory_shader::gfx10::{self, Instruction};
 use victory_shader::{Container, DxilProgram, FourCC, HwStage, ShaderError, native_programs};
 
 /// Files above this size are skipped (read whole into memory for now).
 pub(crate) const MAX_FILE: u64 = 2 << 30;
 
-/// A shader container in a file: as is, or packed in an SGD5 record.
-pub(crate) enum Source<'a> {
-    Raw { offset: usize, data: &'a [u8] },
-    Packed(sgd5::Record<'a>),
+/// A shader container stored as is in a file.
+pub(crate) struct Source<'a> {
+    offset: usize,
+    data: &'a [u8],
 }
 
 impl Source<'_> {
-    /// The container bytes; `None` if a packed record is corrupt.
+    /// The container bytes. (Always there: packed formats of a title's own
+    /// are not read here.)
     pub(crate) fn bytes(&self) -> Option<Cow<'_, [u8]>> {
-        match self {
-            Source::Raw { data, .. } => Some(Cow::Borrowed(data)),
-            Source::Packed(r) => r.unpack().map(Cow::Owned),
-        }
+        Some(Cow::Borrowed(self.data))
     }
 
     pub(crate) fn label(&self) -> String {
-        match self {
-            Source::Raw { offset, .. } => format!("@{offset:#x}"),
-            Source::Packed(r) => format!("@{:#x} {}", r.offset, r.name.unwrap_or("?")),
-        }
+        format!("@{:#x}", self.offset)
     }
 }
 
-/// The packed records of SGD5 data, and every container stored as is (the
-/// executable keeps some records uncompressed), found by its magic.
+/// Every container stored as is in `data`, found by its magic.
 pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
-    let mut out: Vec<Source<'_>> = Vec::new();
-    if sgd5::is_sgd5(data) {
-        out.extend(sgd5::records(data).into_iter().map(Source::Packed));
+    memchr::memmem::find_iter(data, b"DXBC")
+        .filter_map(|offset| {
+            let tail = &data[offset..];
+            // DXBC total size, validated below. Hash the container, not the
+            // rest of its carrier, so offline warming uses the runtime key.
+            let size = u32::from_le_bytes(tail.get(0x18..0x1c)?.try_into().ok()?) as usize;
+            let data = tail.get(..size)?;
+            Container::parse(data).ok()?;
+            Some(Source { offset, data })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sources;
+
+    #[test]
+    fn embedded_containers_keep_runtime_hashes() {
+        // A 32-byte DXBC with no parts; the scan should not add carrier bytes.
+        let shader = b"DXBC\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\x20\0\0\0\0\0\0\0";
+        let first = [b"MZ".as_slice(), shader, b"first suffix"].concat();
+        let second = [b"PE header".as_slice(), shader, b"other suffix", b"DXBC"].concat();
+        let runtime_hash = blake3::hash(shader);
+        for (carrier, label) in [(&first, "@0x2"), (&second, "@0x9")] {
+            let entries = sources(carrier);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].label(), label);
+            assert_eq!(blake3::hash(&entries[0].bytes().unwrap()), runtime_hash);
+        }
     }
-    let raw = memchr::memmem::find_iter(data, b"DXBC")
-        .filter(|&offset| Container::parse(&data[offset..]).is_ok())
-        .map(|offset| Source::Raw {
-            offset,
-            data: &data[offset..],
-        });
-    out.extend(raw);
-    out
 }
 
 #[derive(Default)]
@@ -74,6 +86,13 @@ struct Totals {
 pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
     let paths = crate::default_paths(paths)?;
     let mut t = Totals::default();
+    // `VICTORY_SHADER_ONLY=<hash>,<hash>`: only the containers with these hashes (the 16
+    // digits a run's log names a shader by); `VICTORY_SHADER_SAVE=<folder>`: each one's
+    // bytes written there as `<hash>.bin`.
+    let only: Option<Vec<String>> = std::env::var("VICTORY_SHADER_ONLY")
+        .ok()
+        .map(|v| v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect());
+    let save = std::env::var_os("VICTORY_SHADER_SAVE").map(PathBuf::from);
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
             .into_iter()
@@ -96,12 +115,22 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                     eprintln!("corrupt record {}{}", path.display(), source.label());
                     continue;
                 };
+                if let Some(only) = &only {
+                    let hash = blake3::hash(&bytes).to_hex();
+                    if !only.iter().any(|h| h == &hash[..16]) {
+                        continue;
+                    }
+                    if let Some(dir) = &save {
+                        std::fs::create_dir_all(dir)?;
+                        std::fs::write(dir.join(format!("{}.bin", &hash[..16])), &bytes)?;
+                    }
+                }
                 let Ok(container) = Container::parse(&bytes) else {
                     continue;
                 };
                 found_here += 1;
                 t.containers += 1;
-                let dxil = container.part(FourCC::DXIL);
+                let dxil = container.part(FourCC::DXIL).or(container.part(FourCC::ACCC));
                 t.with_dxil_part += usize::from(dxil.is_some());
                 let program = dxil.and_then(|p| DxilProgram::parse(p.data).ok());
                 let mut listing = Vec::new();
@@ -113,6 +142,11 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                         for n in &programs {
                             *t.native_stages.entry(n.stage).or_default() += 1;
                             list.push(format!("{:?} {} B", n.stage, n.code.len()));
+                            if disasm {
+                                listing.push(format!("    {:?} stage I/O: {:?}", n.stage, n.io));
+                                listing.extend(n.layout.iter().map(|p| format!("    {p:?}")));
+                                listing.extend(n.used.iter().map(|u| format!("    {u:?}")));
+                            }
                             match gfx10::decode(&n.code) {
                                 Ok(insts) => {
                                     t.decoded += 1;
@@ -122,9 +156,6 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                                         *t.unnamed.entry(key).or_default() += 1;
                                     }
                                     if disasm {
-                                        listing
-                                            .extend(n.layout.iter().map(|p| format!("    {p:?}")));
-                                        listing.extend(n.used.iter().map(|u| format!("    {u:?}")));
                                         listing.extend(
                                             insts.iter().map(|i| format_instruction(i, n.wave64)),
                                         );
@@ -169,7 +200,9 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                     None => "no parsable DXIL program".to_owned(),
                 } + &native;
                 if verbose {
-                    println!("{}{}: {line}", path.display(), source.label());
+                    // As a run's log and a replay name it (`hash=`).
+                    let hash = blake3::hash(&bytes).to_hex();
+                    println!("{}{} #{}: {line}", path.display(), source.label(), &hash[..16]);
                     for l in &listing {
                         println!("{l}");
                     }

@@ -1,6 +1,6 @@
 # Sixth Star — test status
 
-Last updated: 2026-11-28
+Last updated: 2026-11-29 (experimental branch `exp/vnv-runtime`, see History; the results below are of `main`)
 Build measured: `b5efb43`. Defaults changed since: `e847242` (texture fallback off again) and `ae1ceaf` (wide fills on), see Settings; neither is measured on the title yet
 Binary: sixth-star.exe
 
@@ -531,6 +531,7 @@ Task Manager figures were not taken for this run.
 | 2026-11-27 | `b5efb43` | stability run (`best` switches): ended by itself after a session of about 6 min (exit code 1), gameplay ~0.2 FPS | from the runner's lines; no error, device removal or panic logged; seen as a crash by the maintainer |
 | 2026-11-27 | `b5efb43` | gameplay ~0.7 FPS (median 1,438.3 ms/frame) with the defaults (fallback on); ~0.9 FPS (1,076.4 ms/frame) with `VICTORY_TEXTURE_FROM_COPY=1` | measured by the maintainer with `ab.bat` (gameplay frame lines only, from 120 s on, one run each); slower than 2026-11-26; no errors, device removals or panics; sometimes missing textures (user-reported) |
 | 2026-11-26 | `3bc7b56` | intro cutscene 21.5–23.0 FPS, then the picture froze | measured by the maintainer from the runner's frame line on 2026-11-26: ~27 ms CPU preparing, ~11 ms GPU, GPU ~25% busy (CPU-bound); flickering, missing character textures and a slow start-up observed by the maintainer |
+| 2026-11-29 | branch `exp/vnv-runtime` (not `main`) | experimental runtime on the VIctory-NVIDIA / foxhound base (GPL-3.0, credits in docs/credits-runtime.md), with only generic parts kept. New: blocking fence waits wait for their value alone under the relay; big `XMemAllocDefault` blocks are write-watched; buffer-to-texture copies read the source's host copy (only changed pages); shader cache keyed on the translator's whole fingerprint, failures cached, one host pipeline per pipeline state, one range check per wide LDS access; a presenter deadlock on the composer fallback fixed. Stand-in title, 32 buffers of 3 MB, a frame ahead, 5 % rewritten: 7.97 -> 2.15 ms/frame (100 % rewritten: 22.4 -> 22.9, unchanged); autotest: 5 configurations, picture right | automated, on the stand-in title and tests (no game); **not measured on the title**; `main` keeps the previous runtime |
 
 ## Notes
 

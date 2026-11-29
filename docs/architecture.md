@@ -6,7 +6,7 @@ upstream VIctory fork; the product is Sixth Star.
 ```
  user's files (outside repo)             VIctory
  ───────────────────────────             ─────────────────────────────────────────
- game assets ──────────────────────────► victory-pipeline + victory-game
+ game assets ──────────────────────────► victory-pipeline
                                          (victory-formats, victory-shader)
                                                     │
                                                     ▼
@@ -40,13 +40,12 @@ Converting them ahead of time from files is only a warm-up.
 | `victory-shader` | Xbox shader containers → host shaders |
 | `victory-formats` | the GPU's texture layouts (sizes, tiling, detiling), audio codecs; planned: BCPack |
 | `victory-pipeline` | converter trait, content-addressed cache |
-| `victory-game` | the title-specific formats, build identities, hooks |
 | `apps/victory` | command-line front end |
 | `xtask` | asset-policy check, git hooks |
 | `tests/fixtures/hle-probe` | a stand-in "title" (our own code) for loader tests |
 
-Everything except `victory-game` is platform-level and can be tested with
-any Xbox Series title.
+Every crate is platform-level and can be tested with any Xbox Series
+title.
 
 ## Import resolution
 
@@ -98,5 +97,5 @@ to the per-lane load or choice that gives each lane its own (a mask's
 `v_cndmask_b32`, or an if/else whose arms each set it: traced on the paths
 the lanes take, from structurisation), and accessed with a non-uniform heap
 index in one pass. `sixth-star translate`
-runs every shader it finds (containers, SGD5 files) through these and
+runs every shader it finds (DXBC containers) through these and
 lists what they cannot handle yet.

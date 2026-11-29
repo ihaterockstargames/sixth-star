@@ -2,7 +2,8 @@
 resolver = "3"
 members = ["crates/*", "apps/*", "xtask"]
 # Fixtures are standalone crates built on demand by integration tests.
-exclude = ["tests/fixtures"]
+# membench uses our own shader bench module, not in this tree.
+exclude = ["tests/fixtures", "apps/membench"]
 
 [workspace.package]
 version = "0.1.0"
@@ -21,7 +22,6 @@ victory-gpu = { path = "crates/victory-gpu" }
 victory-shader = { path = "crates/victory-shader" }
 victory-formats = { path = "crates/victory-formats" }
 victory-pipeline = { path = "crates/victory-pipeline" }
-victory-game = { path = "crates/victory-game" }
 sixth-telemetry = { path = "crates/sixth-telemetry" }
 sixth-memory = { path = "crates/sixth-memory" }
 

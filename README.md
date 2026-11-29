@@ -140,12 +140,11 @@ This is a research project, not a finished emulator. Test reports are useful eve
 | `crates/victory-shader` | Xbox shader containers → host shaders |
 | `crates/victory-formats` | texture layouts, detiling and audio codecs; BCPack planned |
 | `crates/victory-pipeline` | converter trait and content-addressed cache |
-| `crates/victory-game` | title-specific formats, build identities and hooks |
 | `docs` | architecture, ADRs and the asset policy |
 | `xtask` | asset-policy check and git hooks |
 | `tests/fixtures/hle-probe` | a stand-in "title" (our own code) for loader tests |
 
-Everything except `victory-game` is platform-level and can be tested with any Xbox Series title. The `victory-*` names are internal crate names inherited from the upstream VIctory fork; the product is Sixth Star.
+Every crate is platform-level and can be tested with any Xbox Series title. The `victory-*` names are internal crate names inherited from the upstream VIctory fork; the product is Sixth Star.
 
 ## Settings
 

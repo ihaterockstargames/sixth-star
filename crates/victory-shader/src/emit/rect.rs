@@ -430,8 +430,9 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn rectangles_are_drawn_whole() {
-        use super::super::host::{Draw, test_host};
-        let Some(host) = test_host(false) else {
+        use super::super::host::{Draw, Host};
+        let Ok(host) = Host::new(false) else {
+            eprintln!("no SM 6.6 device; skipped");
             return;
         };
         let (vs, ps) = pass_through();

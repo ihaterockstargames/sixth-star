@@ -28,7 +28,12 @@
 //! 1 to 100; default 100. The rows are the buffer's last ones, so the
 //! moving bar is always among them; the rest keep last frame's bytes, which
 //! are the same, so the picture does not change: a measure of whether the
-//! runtime brings only what changed up to date).
+//! runtime brings only what changed up to date). `TEST_TITLE_AHEAD` (0 or
+//! 1; default 0): with 1, frame n waits for frame n-1 only, so one frame is
+//! on the card while the next is recorded (two allocators and lists, as a
+//! title that runs a frame ahead). `TEST_TITLE_BLOCKING` (0 or 1; default
+//! 0): with 1, the wait is `SetEventOnCompletion` with no event, which
+//! blocks in the call, instead of an event waited for.
 
 #![no_std]
 #![no_main]
@@ -460,12 +465,25 @@ fn run() -> Result<(), u32> {
     let max_frames = setting(b"TEST_TITLE_FRAMES\0", u64::MAX);
     let copies = setting(b"TEST_TITLE_COPIES\0", 1).clamp(1, MAX_COPIES as u64) as usize;
     let dirty = setting(b"TEST_TITLE_DIRTY\0", 100).clamp(1, 100) as u32;
+    let ahead = setting(b"TEST_TITLE_AHEAD\0", 0).min(1);
+    let blocking = setting(b"TEST_TITLE_BLOCKING\0", 0) != 0;
     // The rows rewritten after the first frame: at least the bar's strip.
     let dirty_rows = (COPIED * dirty).div_ceil(100).max(STRIP);
     let mut frequency = 0;
     // SAFETY: fills our value.
     unsafe { QueryPerformanceFrequency(&mut frequency) };
-    Line::new().text(b"TEST-TITLE start seconds=").number(seconds).text(b" copies=").number(copies as u64).text(b" dirty=").number(u64::from(dirty)).end();
+    Line::new()
+        .text(b"TEST-TITLE start seconds=")
+        .number(seconds)
+        .text(b" copies=")
+        .number(copies as u64)
+        .text(b" dirty=")
+        .number(u64::from(dirty))
+        .text(b" ahead=")
+        .number(ahead)
+        .text(b" blocking=")
+        .number(u64::from(blocking))
+        .end();
 
     let null: This = core::ptr::null_mut();
     // The device: the interface version the runtime checks, the rest zero.
@@ -480,12 +498,15 @@ fn run() -> Result<(), u32> {
         let mut queue = null;
         let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
         check(method::<Create<QueueDesc>>(device, 0x40)(device, &desc, &IID_QUEUE, &mut queue), Step::Queue)?;
-        let mut allocator = null;
+        // One allocator and list per frame on the card at once.
+        let mut allocators = [null; 2];
+        let mut lists = [null; 2];
         let create_allocator = method::<extern "system" fn(This, u32, *const Guid, *mut This) -> Hr>(device, 0x48);
-        check(create_allocator(device, 0, &IID_ALLOCATOR, &mut allocator), Step::Allocator)?;
-        let mut list = null;
         let create_list = method::<extern "system" fn(This, u32, u32, This, This, *const Guid, *mut This) -> Hr>(device, 0x60);
-        check(create_list(device, 0, 0, allocator, null, &IID_LIST, &mut list), Step::List)?;
+        for i in 0..=ahead as usize {
+            check(create_allocator(device, 0, &IID_ALLOCATOR, &mut allocators[i]), Step::Allocator)?;
+            check(create_list(device, 0, 0, allocators[i], null, &IID_LIST, &mut lists[i]), Step::List)?;
+        }
         let mut fence = null;
         let create_fence = method::<extern "system" fn(This, u64, u32, *const Guid, *mut This) -> Hr>(device, 0x120);
         check(create_fence(device, 0, 0, &IID_FENCE, &mut fence), Step::Fence)?;
@@ -547,17 +568,20 @@ fn run() -> Result<(), u32> {
             return Err(Step::Event as u32);
         }
 
-        let close = method::<extern "system" fn(This) -> Hr>(list, 0x48);
-        let reset = method::<extern "system" fn(This, This, This) -> Hr>(list, 0x50);
-        let copy_region = method::<extern "system" fn(This, *const CopyLocation, u32, u32, u32, *const CopyLocation, *const c_void)>(list, 0x80);
-        let barrier = method::<extern "system" fn(This, u32, *const Barrier)>(list, 0xd0);
-        let clear_rtv = method::<extern "system" fn(This, u64, *const [f32; 4], u32, *const Rect)>(list, 0x1a0);
-        let reset_allocator = method::<extern "system" fn(This) -> Hr>(allocator, 0x40);
+        // (Both lists, and both allocators, share their tables.)
+        let close = method::<extern "system" fn(This) -> Hr>(lists[0], 0x48);
+        let reset = method::<extern "system" fn(This, This, This) -> Hr>(lists[0], 0x50);
+        let copy_region = method::<extern "system" fn(This, *const CopyLocation, u32, u32, u32, *const CopyLocation, *const c_void)>(lists[0], 0x80);
+        let barrier = method::<extern "system" fn(This, u32, *const Barrier)>(lists[0], 0xd0);
+        let clear_rtv = method::<extern "system" fn(This, u64, *const [f32; 4], u32, *const Rect)>(lists[0], 0x1a0);
+        let reset_allocator = method::<extern "system" fn(This) -> Hr>(allocators[0], 0x40);
         let execute = method::<extern "system" fn(This, u32, *const This)>(queue, 0x50);
         let signal = method::<extern "system" fn(This, This, u64) -> Hr>(queue, 0x70);
         let present = method::<extern "system" fn(This, u32, *const Plane, *const u8) -> Hr>(queue, 0xf0);
         let on_completion = method::<extern "system" fn(This, u64, *mut c_void) -> Hr>(fence, 0x48);
-        check(close(list), Step::Close)?;
+        for &list in &lists[..=ahead as usize] {
+            check(close(list), Step::Close)?;
+        }
 
         let transition = |before: u32, after: u32| Barrier { kind: 0, flags: 0, resource: target, subresource: 0xffff_ffff, before, after };
         let band = Rect { left: 0, top: 0, right: WIDTH as i32, bottom: BAND as i32 };
@@ -596,6 +620,8 @@ fn run() -> Result<(), u32> {
             for d in &data[..copies] {
                 fill(*d, frame, first);
             }
+            let slot = (frame % (ahead + 1)) as usize;
+            let (allocator, list) = (allocators[slot], lists[slot]);
             check(reset_allocator(allocator), Step::AllocatorReset)?;
             check(reset(list, allocator, null), Step::ListReset)?;
             barrier(list, 1, &transition(0, 4));
@@ -611,8 +637,14 @@ fn run() -> Result<(), u32> {
             execute(queue, 1, &list);
             check(signal(queue, fence, frame), Step::Signal)?;
             check(present(queue, 1, &plane, core::ptr::null()), Step::Present)?;
-            check(on_completion(fence, frame, event), Step::WaitEvent)?;
-            if WaitForSingleObject(event, 10_000) != 0 {
+            // The frame whose allocator is reset next.
+            let wanted = frame - ahead;
+            if blocking {
+                check(on_completion(fence, wanted, core::ptr::null_mut()), Step::WaitEvent)?;
+            } else if wanted > 0 {
+                check(on_completion(fence, wanted, event), Step::WaitEvent)?;
+            }
+            if !blocking && wanted > 0 && WaitForSingleObject(event, 10_000) != 0 {
                 Line::new().text(b"TEST-TITLE hang frame=").number(frame).end();
                 return Err(Step::Hang as u32);
             }
