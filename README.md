@@ -57,7 +57,20 @@ The title is loaded as a normal Windows PE image. Every import is resolved in th
 | DXR | 🟡 Prototype | `apps/dxr-proto` explores ray tracing; not yet a complete title path. |
 | Stability and performance | 🔴 Expect issues | Crashes, missing effects and low frame rates are expected. |
 
-Test report: [STATUS.md](STATUS.md) — machine, settings and measured frame rates.
+### Current results on the test title
+
+| | |
+|---|---|
+| Stage | **In the world** (gameplay reached), **not playable yet** |
+| Test machine | NVIDIA GeForce RTX 3070 8 GB (driver 610.88, Resizable BAR on), AMD Ryzen 7 5800X, 32 GB RAM, Windows 11 Pro 26100, 1920x1080 output, Series S profile |
+| Gameplay frame rate | **4.59 FPS** (217.9 ms/frame) measured on 2026-11-26; **~0.7 FPS** on 2026-11-27 with a texture fallback since turned off. Rendered frames only, no frame generation, measured by the maintainer with `ab.bat` |
+| Menus, intro cutscene | ~30 FPS in menus (approximate); intro cutscene 21.5–23.0 FPS (2026-11-26) |
+| Stability | not measured: the longest recorded session ended after about 6 minutes |
+| Picture | experimental: a flickering intro, textures missing at times |
+| What limits it | in gameplay, CPU preparation of the console's command lists, the GPU, and copying GPU writes back to title memory, one after the other; texture memory spilling past the 8 GB card's budget |
+| Next build to measure | branch [`exp/vnv-runtime`](https://github.com/ihaterockstargames/sixth-star/tree/exp/vnv-runtime): a second runtime on the VIctory-NVIDIA / foxhound base, generic parts only, with fewer bytes copied per frame. Measured on a stand-in title and in tests only, **not on the test title yet** |
+
+Every figure above was measured on this one machine. Nothing here was measured by anyone else. Full report, settings and history: [STATUS.md](STATUS.md).
 
 This is a research project, not a finished emulator. Test reports are useful even when they are negative: include the GPU, driver, Windows version and the relevant log lines.
 
