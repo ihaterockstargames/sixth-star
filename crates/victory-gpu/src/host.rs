@@ -553,7 +553,10 @@ fn bury(finished: u64) {
         }
         retired.drain(..n).collect()
     };
-    drop(done);
+    // (On a thread of its own when there is one: `bury_thread`.)
+    if let Some(done) = bury_thread::give(done) {
+        drop(done);
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -2177,6 +2180,20 @@ fn scratch_wb() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_WB").is_none_or(|v| v != "0"))
 }
 
+/// The most bytes of scratch chunks kept spare with limited RAM: as many as
+/// lists have held at once at their most (all of them alive, with what was
+/// spare), from [`SPARE_MOST`] to 512 MiB. A flat 128 MiB was less than the
+/// lists of two submissions in the air took: what came back past it was
+/// freed and made again at once, every frame (a stand-in title with 32
+/// copies: 16 chunks, 67 MB, made a frame), each new chunk's pages faulted
+/// in by the submitting thread.
+fn scratch_keep_most() -> u64 {
+    ALIVE_PEAK.load(Ordering::Relaxed).clamp(SPARE_MOST, 512 << 20)
+}
+
+/// The most bytes of scratch chunks alive at once since the start.
+static ALIVE_PEAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     if scratch_pool()
@@ -2196,7 +2213,8 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
-    ALIVE[2].fetch_add(size, Ordering::Relaxed);
+    let alive = ALIVE[2].fetch_add(size, Ordering::Relaxed) + size;
+    ALIVE_PEAK.fetch_max(alive, Ordering::Relaxed);
     Some(Chunk {
         buffer,
         data: data as usize,
@@ -2219,7 +2237,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
                 let limit = if keep_freed() && !crate::residency::limited_host_ram() {
                     SPARE_KEPT
                 } else {
-                    SPARE_MOST
+                    scratch_keep_most()
                 };
                 spare.give(chunk, size, limit)
             } else {
@@ -2647,6 +2665,9 @@ struct Deferred {
     pooled: Vec<(Chunk, u64, bool)>,
     /// Standalone upload footprints kept through this list's fence (movie planes).
     plane_uploads: Vec<(Chunk, u64)>,
+    /// Buffers on the card between copies (`place::between`) and their size
+    /// class, given back to their pool when the list is reset.
+    between: Vec<(ID3D12Resource, u64)>,
     /// Title textures whose upload the list's prelude records if the check at
     /// submission finds it due (`crate::texture::prelude_uploads`).
     prelude_uploads: Vec<crate::texture::PreludeUpload>,
@@ -2725,6 +2746,7 @@ impl Drop for Deferred {
     fn drop(&mut self) {
         give_chunks(std::mem::take(&mut self.plane_uploads));
         give_uploads(std::mem::take(&mut self.pooled));
+        place::give_between(std::mem::take(&mut self.between));
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }
@@ -4153,7 +4175,42 @@ impl RelayBack {
 
 /// For the frame-rate line, with [`late`]: what the line of flights did
 /// per frame since the last one.
+/// Diagnostics builds: buffers made, by the line that asked and the kind,
+/// since the last frame-rate line ([`made_by_line`]).
+#[cfg(feature = "diagnostics")]
+static MADE_BY: Mutex<Option<std::collections::HashMap<(&'static std::panic::Location<'static>, &'static str), (u64, u64)>>> =
+    Mutex::new(None);
+
+/// Notes a buffer of `size` bytes made for the caller's caller chain's first
+/// line outside the buffer constructors (`#[track_caller]`).
+#[cfg(feature = "diagnostics")]
+#[track_caller]
+pub(crate) fn made_by(kind: &'static str, size: u64) {
+    let at = std::panic::Location::caller();
+    let mut map = MADE_BY.lock().unwrap_or_else(|e| e.into_inner());
+    let e = map.get_or_insert_with(Default::default).entry((at, kind)).or_default();
+    *e = (e.0 + 1, e.1 + size);
+}
+
+/// The lines that made the most buffers since the last frame-rate line.
+#[cfg(feature = "diagnostics")]
+fn made_by_line(frames: f64) {
+    let Some(map) = MADE_BY.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    let mut all: Vec<_> = map.into_iter().collect();
+    all.sort_unstable_by_key(|(_, (n, bytes))| std::cmp::Reverse((*bytes, *n)));
+    let most: Vec<String> = all
+        .iter()
+        .take(6)
+        .map(|((at, kind), (n, bytes))| format!("{:.1}/frame {kind} {:.1} MB/frame at {}:{}", *n as f64 / frames, *bytes as f64 / frames / 1e6, at.file(), at.line()))
+        .collect();
+    tracing::info!("buffers made per frame, by the line that asked: {}", most.join("; "));
+}
+
 fn late_line(frames: f64) {
+    #[cfg(feature = "diagnostics")]
+    made_by_line(frames);
     {
         let [n, bytes, _] = &crate::list::COPIES_FROM_COPIES;
         let (n, bytes) = (n.swap(0, Ordering::Relaxed) as f64, bytes.swap(0, Ordering::Relaxed) as f64);
@@ -8350,11 +8407,45 @@ impl HostList {
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
+        // Title copies whose bytes are not moved yet ([`CopyRun`]).
+        let mut run = CopyRun::default();
         for (i, step) in self.deferred().copies.iter().enumerate() {
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
             }
+            // What the run writes is done before anything that may read it:
+            // a fill of title bytes it writes, or a step that is not a copy.
+            // (A refresh is only noted here; it reads when the batch is
+            // flushed, after the run, as it read after the copies before.)
+            match step {
+                Step::Copy(..) | Step::Refresh(..) => {}
+                &Step::Fill(_, src, len, _) => {
+                    if run.writes(src, len) {
+                        us += run.finish();
+                    }
+                }
+                _ => us += run.finish(),
+            }
             let (started, copied) = match step {
+                &Step::Copy(dst, src, len) if copy_runs() => {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        copies += 1;
+                    }
+                    batch.fill();
+                    batch.title_written();
+                    if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
+                        crate::heap_marks::prep_wrote();
+                    }
+                    crate::port::copied(dst, src, len);
+                    // One that touches what the run moves goes after it.
+                    if run.conflicts(dst, src, len) {
+                        us += run.finish();
+                    }
+                    run.push(dst, src, len);
+                    bytes += len as u64;
+                    continue;
+                }
                 &Step::Copy(dst, src, len) => {
                     let started = std::time::Instant::now();
                     #[cfg(feature = "diagnostics")]
@@ -8480,6 +8571,7 @@ impl HostList {
             us += started.elapsed();
             bytes += copied as u64;
         }
+        us += run.finish();
         PREPARING[0].fetch_add(us.as_micros() as u64, Ordering::Relaxed);
         PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
         SPLIT[7].fetch_add(us.as_nanos() as u64, Ordering::Relaxed);
@@ -9006,6 +9098,144 @@ mod written_spans_tests {
 /// that the card alone reads, when the lists run; they are done before the
 /// next step that writes title memory or runs code of ours, and before the
 /// submission goes on from its steps.
+/// Whether the title's own copies of its memory are moved together, on
+/// several threads (`VICTORY_COPY_RUNS=0`: one after the other, each where
+/// the lists name it, as before) ([`CopyRun`]).
+///
+/// Measured in a title's gameplay (RTX 3070, 5800X): 21.4 ms a frame of the
+/// submitting thread for 67 MB of them, one memcpy after the other.
+fn copy_runs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_RUNS").is_none_or(|v| v != "0") && wide_refresh())
+}
+
+/// Consecutive title copies of a submission's steps whose bytes are not
+/// moved yet: moved together by [`CopyRun::finish`], on several threads in
+/// pieces of [`CopyRun::PIECE`] when they are many bytes.
+///
+/// Title memory ends as it did one copy after the other: a run holds no two
+/// copies where one writes what the other reads or writes (such a copy ends
+/// the run first, [`CopyRun::conflicts`]), and it is finished before a fill
+/// reads what it writes and before every step that is not a copy or a
+/// refresh. What each copy notes (the journal, the card's copies) follows
+/// its bytes.
+#[derive(Default)]
+struct CopyRun {
+    /// Destination, source, bytes.
+    copies: Vec<(usize, usize, usize)>,
+    bytes: usize,
+}
+
+impl CopyRun {
+    /// The most of a copy one task moves.
+    const PIECE: usize = 256 << 10;
+    /// Below this many bytes in all, one thread moves them.
+    const WIDE_FROM: usize = 1 << 20;
+    /// A run this long is finished first: [`CopyRun::conflicts`] looks at
+    /// every copy in it.
+    const MOST: usize = 1024;
+
+    fn push(&mut self, dst: usize, src: usize, len: usize) {
+        self.copies.push((dst, src, len));
+        self.bytes += len;
+    }
+
+    /// Whether a copy of `len` bytes from `src` to `dst` writes what a copy
+    /// of the run reads or writes, or reads what one writes; or the run is
+    /// long enough.
+    fn conflicts(&self, dst: usize, src: usize, len: usize) -> bool {
+        let meet = |a: usize, b: usize, n: usize| a < b + n && b < a + len;
+        self.copies.len() >= Self::MOST
+            || self.copies.iter().any(|&(d, s, n)| meet(dst, d, n) || meet(src, d, n) || meet(dst, s, n))
+    }
+
+    /// Whether the run writes any of `[at, at + len)`.
+    fn writes(&self, at: usize, len: usize) -> bool {
+        self.copies.iter().any(|&(d, _, n)| at < d + n && d < at + len)
+    }
+
+    /// Moves the run's bytes and notes them; the time it took.
+    fn finish(&mut self) -> std::time::Duration {
+        if self.copies.is_empty() {
+            return std::time::Duration::ZERO;
+        }
+        let started = std::time::Instant::now();
+        let copies = std::mem::take(&mut self.copies);
+        if std::mem::take(&mut self.bytes) < Self::WIDE_FROM {
+            for &(dst, src, len) in &copies {
+                copy_mapped(dst as *mut u8, src as *const u8, len, true);
+            }
+        } else {
+            let tasks = std::sync::Arc::new(copy_tasks(&copies, Self::PIECE));
+            let shared = tasks.clone();
+            crate::shadow::wide_each(tasks.len(), move |i| {
+                for &(dst, src, len) in &shared[i] {
+                    copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                }
+            });
+            COPY_RUNS[1].fetch_add(1, Ordering::Relaxed);
+        }
+        for &(dst, _, len) in &copies {
+            // With the submission's one asking: the journal learns it.
+            crate::watch::wrote(dst, len);
+            // What the card holds there may be another value although ours
+            // did not change.
+            if send::own() {
+                crate::shadow::send_copied(dst, len);
+            }
+        }
+        COPY_RUNS[0].fetch_add(1, Ordering::Relaxed);
+        started.elapsed()
+    }
+}
+
+/// `copies` cut into tasks of about `piece` bytes each: big copies in
+/// pieces, small ones together, in order.
+fn copy_tasks(copies: &[(usize, usize, usize)], piece: usize) -> Vec<Vec<(usize, usize, usize)>> {
+    let mut tasks: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new()];
+    let mut filled = 0;
+    for &(dst, src, len) in copies {
+        let mut at = 0;
+        while at < len {
+            let n = (len - at).min(piece - filled);
+            tasks.last_mut().expect("a task").push((dst + at, src + at, n));
+            at += n;
+            filled += n;
+            if filled == piece {
+                tasks.push(Vec::new());
+                filled = 0;
+            }
+        }
+    }
+    tasks.retain(|t| !t.is_empty());
+    tasks
+}
+
+#[cfg(test)]
+#[test]
+fn copy_runs_keep_the_order_where_it_matters() {
+    let mut run = CopyRun::default();
+    run.push(1000, 5000, 100);
+    // Apart from it: may join.
+    assert!(!run.conflicts(2000, 6000, 100));
+    // Writes what it writes, reads what it writes, writes what it reads.
+    assert!(run.conflicts(1050, 7000, 100));
+    assert!(run.conflicts(3000, 1099, 10));
+    assert!(run.conflicts(4950, 8000, 51));
+    // Touching ends are apart.
+    assert!(!run.conflicts(1100, 900, 100));
+    assert!(run.writes(1099, 1) && !run.writes(1100, 50));
+    // Cut in pieces in order, every byte once.
+    let tasks = copy_tasks(&[(0, 10_000, 300), (1000, 20_000, 50)], 128);
+    let flat: Vec<_> = tasks.iter().flatten().copied().collect();
+    assert_eq!(flat, vec![(0, 10_000, 128), (128, 10_128, 128), (256, 10_256, 44), (1000, 20_000, 50)]);
+    assert!(tasks.iter().all(|t| t.iter().map(|c| c.2).sum::<usize>() <= 128));
+}
+
+/// Copy runs finished, and those moved on several threads, since the last
+/// frame-rate line ([`CopyRun`]).
+static COPY_RUNS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 fn wide_fills() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_FILLS").is_none_or(|v| v != "0") && wide_refresh())
@@ -9414,6 +9644,7 @@ impl Host {
         }
     }
 
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // (cut from a block, if it is small enough: `crate::pool::cpu_buffer`)
         if let Some(cut) = crate::pool::cpu_buffer(&self.device, crate::pool::CpuBuffer::Upload, size) {
@@ -9423,9 +9654,12 @@ impl Host {
     }
 
     /// [`Host::upload_buffer`] as an allocation of its own.
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn upload_buffer_own(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        made_by("upload", size);
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_UPLOAD,
             ..Default::default()
@@ -9482,9 +9716,12 @@ impl Host {
     /// (implicitly promotable to `COPY_SOURCE` / `SRV` / `CBV` and decaying
     /// back to `COMMON` after each submission). Lets CPU upload fills hit L3
     /// cache instead of bypassing it through write-combined `UPLOAD` memory.
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn writeback_upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        made_by("upload", size);
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -10440,6 +10677,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+mod bury_thread;
 mod refresh_batch;
 mod meter;
 mod present;

@@ -380,13 +380,50 @@ impl HostList {
         Some(between)
     }
 
-    /// A buffer on the card for this recording alone.
+    /// A buffer on the card for this recording alone: one the pool kept
+    /// ([`give_between`]) or a new one, by size classes of powers of two.
     fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
-        let buffer = host.uav_buffer(len.next_multiple_of(1 << 16))?;
-        name(&buffer, || "bytes between copies".into());
-        self.keep(&buffer);
+        let class = len.next_multiple_of(1 << 16).next_power_of_two();
+        let kept = BETWEEN.lock().unwrap_or_else(|e| e.into_inner()).take(class);
+        let buffer = match kept {
+            Some(buffer) => buffer,
+            None => {
+                let buffer = host.uav_buffer(class)?;
+                name(&buffer, || "bytes between copies".into());
+                buffer
+            }
+        };
+        self.deferred().between.push((buffer.clone(), class));
         Some(buffer)
     }
+}
+
+/// Buffers between copies no list holds, by size class: a copy of title
+/// memory shaders write made one on the card for every such copy, every
+/// frame (a stand-in title: 32 a frame, 98.6 MB), and let it go when its list
+/// was reset. A buffer goes back to the common state at the end of every
+/// submission, as a new one starts.
+static BETWEEN: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
+
+/// The most bytes of the card's memory [`BETWEEN`] keeps.
+const BETWEEN_MOST: u64 = 256 << 20;
+
+/// A list was reset: its buffers between copies, for the next ones.
+pub(super) fn give_between(buffers: Vec<(ID3D12Resource, u64)>) {
+    if buffers.is_empty() {
+        return;
+    }
+    let mut freed = Vec::new();
+    {
+        let mut kept = BETWEEN.lock().unwrap_or_else(|e| e.into_inner());
+        for (buffer, class) in buffers {
+            if let Some(buffer) = kept.give(buffer, class, BETWEEN_MOST) {
+                freed.push(buffer);
+            }
+        }
+    }
+    // Freed outside the lock.
+    drop(freed);
 }
 
 #[cfg(test)]

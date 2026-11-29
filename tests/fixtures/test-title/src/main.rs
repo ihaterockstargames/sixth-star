@@ -34,6 +34,10 @@
 //! title that runs a frame ahead). `TEST_TITLE_BLOCKING` (0 or 1; default
 //! 0): with 1, the wait is `SetEventOnCompletion` with no event, which
 //! blocks in the call, instead of an event waited for.
+//! `TEST_TITLE_BUFFER_COPIES` (0 or 1; default 0): with 1, each buffer is
+//! first copied whole into a second buffer of title memory
+//! (`CopyBufferRegion`), and the picture is made from that copy: the title
+//! copies the runtime moves itself, the same picture.
 
 #![no_std]
 #![no_main]
@@ -467,6 +471,7 @@ fn run() -> Result<(), u32> {
     let dirty = setting(b"TEST_TITLE_DIRTY\0", 100).clamp(1, 100) as u32;
     let ahead = setting(b"TEST_TITLE_AHEAD\0", 0).min(1);
     let blocking = setting(b"TEST_TITLE_BLOCKING\0", 0) != 0;
+    let buffer_copies = setting(b"TEST_TITLE_BUFFER_COPIES\0", 0) != 0;
     // The rows rewritten after the first frame: at least the bar's strip.
     let dirty_rows = (COPIED * dirty).div_ceil(100).max(STRIP);
     let mut frequency = 0;
@@ -552,6 +557,16 @@ fn run() -> Result<(), u32> {
         };
         let mut buffers = [null; MAX_COPIES];
         let mut data = [core::ptr::null_mut::<u8>(); MAX_COPIES];
+        // The buffers the picture is made from: the same, or their copies.
+        let mut mirrors = [null; MAX_COPIES];
+        if buffer_copies {
+            for mirror in mirrors.iter_mut().take(copies) {
+                check(
+                    create_committed(device, &upload, 0, &buffer_desc, 0xac3, core::ptr::null(), &IID_RESOURCE, mirror),
+                    Step::Buffer,
+                )?;
+            }
+        }
         for i in 0..copies {
             check(
                 create_committed(device, &upload, 0, &buffer_desc, 0xac3, core::ptr::null(), &IID_RESOURCE, &mut buffers[i]),
@@ -572,6 +587,7 @@ fn run() -> Result<(), u32> {
         let close = method::<extern "system" fn(This) -> Hr>(lists[0], 0x48);
         let reset = method::<extern "system" fn(This, This, This) -> Hr>(lists[0], 0x50);
         let copy_region = method::<extern "system" fn(This, *const CopyLocation, u32, u32, u32, *const CopyLocation, *const c_void)>(lists[0], 0x80);
+        let copy_buffer = method::<extern "system" fn(This, This, u64, This, u64, u64)>(lists[0], 0x78);
         let barrier = method::<extern "system" fn(This, u32, *const Barrier)>(lists[0], 0xd0);
         let clear_rtv = method::<extern "system" fn(This, u64, *const [f32; 4], u32, *const Rect)>(lists[0], 0x1a0);
         let reset_allocator = method::<extern "system" fn(This) -> Hr>(allocators[0], 0x40);
@@ -629,8 +645,14 @@ fn run() -> Result<(), u32> {
             barrier(list, 1, &transition(4, 0x400));
             // Every buffer holds the same picture: the last copy is the one
             // shown, and each one is the runtime's to bring up to date.
-            for b in &buffers[..copies] {
-                copy_region(list, &dst, 0, BAND, 0, &source(*b), core::ptr::null());
+            for (i, b) in buffers[..copies].iter().enumerate() {
+                let from = if buffer_copies {
+                    copy_buffer(list, mirrors[i], 0, *b, 0, BUFFER_BYTES);
+                    mirrors[i]
+                } else {
+                    *b
+                };
+                copy_region(list, &dst, 0, BAND, 0, &source(from), core::ptr::null());
             }
             barrier(list, 1, &transition(0x400, 0));
             check(close(list), Step::Close)?;
