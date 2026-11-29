@@ -10,6 +10,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod hardware;
+mod sdk;
 mod theme;
 
 use std::collections::VecDeque;
@@ -19,6 +20,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, RichText};
+use sdk::Sdk;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
@@ -48,9 +50,6 @@ struct Settings {
     framegen: FrameGen,
     framegen_x: u32,
     fidelityfx_dir: String,
-    /// Series S: the FidelityFX files the title's own upscale uses; empty: a
-    /// simple (bilinear) upscale in its place, as run.bat does.
-    ffx_dir: String,
     thin: bool,
     copy_runs: bool,
     bury_thread: bool,
@@ -59,6 +58,9 @@ struct Settings {
     upload_pool_mb: u32,
     ask_gap_mb: u32,
     log_all: bool,
+    /// Whether new buffers are waited for until they are resident, as new
+    /// textures are (off: `VICTORY_WAIT_RESIDENT=textures`).
+    wait_buffers: bool,
     /// `KEY=VALUE` or `set "KEY=VALUE"` lines: settings of your own, a title's
     /// shader lists among them; read last.
     extra_settings: String,
@@ -82,7 +84,6 @@ impl Default for Settings {
             framegen: FrameGen::Off,
             framegen_x: 2,
             fidelityfx_dir: String::new(),
-            ffx_dir: String::new(),
             thin: true,
             copy_runs: true,
             bury_thread: true,
@@ -91,6 +92,7 @@ impl Default for Settings {
             upload_pool_mb: 1024,
             ask_gap_mb: 128,
             log_all: false,
+            wait_buffers: false,
             extra_settings: String::new(),
             suggested_once: false,
         }
@@ -156,14 +158,10 @@ const BASE: &[(&str, &str)] = &[
     ("VICTORY_SLOT_EVICT", "1"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
-    // As run.bat sets them. VICTORY_SHADER_OPT is part of the translator's
+    // As run.bat sets it. VICTORY_SHADER_OPT is part of the translator's
     // key: unset is another key than 0, and the shaders prepared ahead
     // (with run.bat or ab.bat) would not be found.
     ("VICTORY_SHADER_OPT", "0"),
-    ("VICTORY_RENDER_SCALE", "1.0"),
-    ("VICTORY_AMBIENT", "0.8"),
-    ("VICTORY_AMBIENT_AIR", "1.5"),
-    ("VICTORY_AMBIENT_SPECULAR", "1"),
 ];
 
 impl Settings {
@@ -218,6 +216,14 @@ impl Settings {
         set("VICTORY_CARD_BUFFERS_MIN_KB", self.card_buffers_min_kb.to_string());
         set("VICTORY_UPLOAD_POOL_MB", self.upload_pool_mb.to_string());
         set("VICTORY_AHEAD_GAP_MB", self.ask_gap_mb.to_string());
+        // New memory: textures are waited for until they are resident (a list
+        // already sent may read them through a slot); buffers not, by
+        // default. Waiting for every buffer was most of the waits, and on a
+        // card over its budget one could last most of a second (run of
+        // 2026-11-29: 41,000 waits, 20.8 s, the longest 730 ms).
+        if !self.wait_buffers {
+            set("VICTORY_WAIT_RESIDENT", "textures".into());
+        }
         if self.log_all {
             set("VICTORY_LOG_ALL", "1".into());
         }
@@ -225,16 +231,7 @@ impl Settings {
         // title's own interval holds it at 30).
         let interval = if self.fps_cap == 0 { "0".to_owned() } else { format!("{:.3}", 1000.0 / f64::from(self.fps_cap)) };
         set("VICTORY_FRAME_INTERVAL_MS", interval);
-        // Series S: the title's upscale through the FidelityFX files given,
-        // else a simple one (its FSR path is not there without them).
-        if self.series_s {
-            let ffx = self.ffx_dir.trim();
-            if !ffx.is_empty() && Path::new(ffx).is_dir() {
-                set("VICTORY_FFX_DIR", ffx.to_owned());
-            } else {
-                set("VICTORY_FFX_SIMPLE", "1".into());
-            }
-        }
+
         if self.dlss {
             set("VICTORY_DLSS", "1".into());
             set("VICTORY_DLSS_MODE", self.dlss_mode.clone());
@@ -301,6 +298,9 @@ enum Tab {
     Output,
 }
 
+/// Where a download's answer comes: the folder, or why not.
+type Fetched = Arc<Mutex<Option<Result<PathBuf, String>>>>;
+
 struct App {
     s: Settings,
     /// The settings as last written, to write them again only when they change.
@@ -313,6 +313,8 @@ struct App {
     problem: bool,
     stopping: bool,
     tab: Tab,
+    /// A download of NVIDIA's or AMD's files under way, and where its answer comes.
+    download: Option<(Sdk, Fetched)>,
 }
 
 impl App {
@@ -327,7 +329,7 @@ impl App {
             s.suggested_once = true;
         }
         let saved = serde_json::to_string(&s).unwrap_or_default();
-        App { s, saved, hw, suggestion, log: Arc::default(), child: None, status: "Ready".into(), problem: false, stopping: false, tab: Tab::Game }
+        App { s, saved, hw, suggestion, log: Arc::default(), child: None, status: "Ready".into(), problem: false, stopping: false, tab: Tab::Game, download: None }
     }
 
     fn apply_suggestion(&mut self) {
@@ -460,6 +462,37 @@ impl App {
         folder.file_name().or_else(|| exe.file_stem()).map(|n| n.to_string_lossy().into_owned())
     }
 
+    fn start_download(&mut self, sdk: Sdk) {
+        let answer = Arc::new(Mutex::new(None));
+        let to = home().join("sdk");
+        let slot = answer.clone();
+        std::thread::spawn(move || {
+            let got = sdk::fetch(sdk, &to);
+            *slot.lock().unwrap() = Some(got);
+        });
+        self.say(format!("Downloading {}", sdk.name()), false);
+        self.download = Some((sdk, answer));
+    }
+
+    /// A finished download sets its folder.
+    fn poll_download(&mut self) {
+        let Some((sdk, answer)) = &self.download else { return };
+        let Some(got) = answer.lock().unwrap().take() else { return };
+        let sdk = *sdk;
+        self.download = None;
+        match got {
+            Ok(dir) => {
+                let dir = dir.display().to_string();
+                match sdk {
+                    Sdk::Streamline => self.s.streamline_dir = dir,
+                    Sdk::FidelityFx => self.s.fidelityfx_dir = dir,
+                }
+                self.say(format!("{} downloaded and checked", sdk.name()), false);
+            }
+            Err(e) => self.say(format!("{} not downloaded: {e}", sdk.name()), true),
+        }
+    }
+
     fn hero(&mut self, ui: &mut egui::Ui, running: bool) {
         let rect = theme::hero(ui, 250.0);
         let inner = rect.shrink2(egui::vec2(28.0, 20.0));
@@ -517,11 +550,6 @@ impl App {
         theme::row(ui, "Console", "The console the game sees. Series S asks for less video memory and suits cards with 10 GB or less.", |ui| {
             theme::segmented(ui, &mut self.s.series_s, &[(true, "Series S", true), (false, "Series X", true)]);
         });
-        if self.s.series_s {
-            theme::row(ui, "FidelityFX upscaler", "Series S: the FidelityFX files the game's own upscale uses. Without them a simple upscale is used.", |ui| {
-                path_control(ui, &mut self.s.ffx_dir, Pick::Folder, "Simple upscale", true);
-            });
-        }
     }
 
     fn graphics_tab(&mut self, ui: &mut egui::Ui) {
@@ -556,13 +584,24 @@ impl App {
                 }
             },
         );
+        if self.s.framegen == FrameGen::Fsr && self.s.series_s && !self.s.dlss {
+            ui.add_space(6.0);
+            theme::note(ui, "On Series S, FSR 3 frame generation runs only with DLSS upscaling on as well: the game's own upscaling is made for Series S sizes only.");
+        }
+        let busy = self.download.is_some();
         if self.s.dlss || self.s.framegen == FrameGen::Dlss {
-            theme::row(ui, "Streamline folder", "NVIDIA's Streamline files, from NVIDIA. This launcher downloads nothing.", |ui| {
+            theme::row(ui, "Streamline folder", "NVIDIA's Streamline files (sl.interposer.dll and the rest). Download fetches NVIDIA's release from its GitHub page and checks NVIDIA's signature.", |ui| {
+                if theme::small(ui, if busy { "Downloading…" } else { "Download" }).clicked() && !busy {
+                    self.start_download(Sdk::Streamline);
+                }
                 path_control(ui, &mut self.s.streamline_dir, Pick::Folder, "Not chosen", true);
             });
         }
         if self.s.framegen == FrameGen::Fsr {
-            theme::row(ui, "FidelityFX folder", "AMD's FidelityFX DLLs, from AMD. This launcher downloads nothing.", |ui| {
+            theme::row(ui, "FidelityFX folder", "AMD's FidelityFX DLLs. Download fetches AMD's signed files from its FidelityFX SDK on GitHub and checks AMD's signature.", |ui| {
+                if theme::small(ui, if busy { "Downloading…" } else { "Download" }).clicked() && !busy {
+                    self.start_download(Sdk::FidelityFx);
+                }
                 path_control(ui, &mut self.s.fidelityfx_dir, Pick::Folder, "Not chosen", true);
             });
         }
@@ -617,6 +656,14 @@ impl App {
         theme::row(ui, "Write-tracking window", "Changed-memory checks this close together are made as one.", |ui| {
             ui.add(egui::DragValue::new(&mut self.s.ask_gap_mb).range(1..=1024).suffix(" MiB"));
         });
+        theme::row(
+            ui,
+            "Wait for new buffers to be on the card",
+            "Off: only new textures are waited for. On a full card a wait can take most of a second, a drop in frame rate.",
+            |ui| {
+                theme::toggle(ui, &mut self.s.wait_buffers);
+            },
+        );
         theme::heading(ui, "Logging");
         theme::row(ui, "Full logging", "Writes every line. Slower; use it for bug reports.", |ui| {
             theme::toggle(ui, &mut self.s.log_all);
@@ -710,6 +757,10 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
         self.autosave();
+        self.poll_download();
+        if self.download.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::DUSK)).show(ctx, |ui| {
             self.hero(ui, running);
             egui::Frame::new().inner_margin(egui::Margin::symmetric(28, 0)).show(ui, |ui| {
@@ -776,11 +827,9 @@ mod tests {
         let get = |k: &str| env.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("VICTORY_SHADER_OPT"), Some("0"), "the translator key of shaders prepared with run.bat");
         assert_eq!(get("VICTORY_FRAME_INTERVAL_MS"), Some("0"));
-        assert_eq!(get("VICTORY_FFX_SIMPLE"), Some("1"));
         let capped = super::Settings { fps_cap: 30, series_s: false, ..s };
         let env = capped.environment().unwrap();
         assert!(env.iter().any(|(k, v)| k == "VICTORY_FRAME_INTERVAL_MS" && v == "33.333"));
-        assert!(!env.iter().any(|(k, _)| k == "VICTORY_FFX_SIMPLE"));
     }
 
     #[test]
