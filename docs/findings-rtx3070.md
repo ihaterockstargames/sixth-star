@@ -89,3 +89,28 @@ own threads do beside it. In order of expected gain:
 
 None of these is measured yet; each will be, on this machine, before it is
 claimed.
+
+## The diagnostics build in the same scene (18:08)
+
+A diagnostics build times every phase (at 14.3 FPS: measuring costs time
+itself; the proportions are what count). Per frame:
+
+| | ms | |
+|---|---|---|
+| Asking Windows which pages the title wrote (`GetWriteWatch`) | **21.5** | 318 askings over **7.5 GB** of address space, 7.43 GB of it unchanged |
+| Refreshing host copies of title memory | 18.6-19.6 | about 5,700 refreshes, 4,800 of them known to copy nothing |
+| The title's own copies and fills | 4.8 | 3.4 MB of copies in 5,311 pieces |
+| Copies in the card's memory, planning steps on the card | 5.1-5.8, 3.4-4.0 | |
+| Descriptor heap records, sending the lists | 2.9-3.2, 2.6-3.2 | |
+| Waiting for the submission lock | up to 4.6 | |
+| Copying GPU writes back (its own thread) | 12.3 | 21.5 MB |
+
+The title sends 15.7 submissions a frame, and every submission asks again
+about the same big buffers, hundreds of MB each, although almost nothing in
+them changed. `GetWriteWatch` costs in proportion to the address range it
+walks, not to what changed. That revises the plan above: the first task is to
+track large, mostly unchanged buffers by page protection (a few microseconds
+per 64 KiB block written, nothing for the rest; the runtime has such guards
+for views already) instead of asking about them every submission. Then the
+refreshes that copy nothing should be dropped before they are queued, rather
+than found out one by one.
