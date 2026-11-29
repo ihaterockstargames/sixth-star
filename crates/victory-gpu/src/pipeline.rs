@@ -160,7 +160,9 @@ impl Shader {
                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
-                    Ok(t) => tracing::info!(
+                    // One for every shader: diagnostics builds only (a new
+                    // part of a title makes hundreds a second).
+                    Ok(t) => tracing::debug!(
                         stage = self.stage,
                         hash = %self.hash,
                         user_data = t.host.user_data.len(),

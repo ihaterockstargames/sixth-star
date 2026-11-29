@@ -8,6 +8,7 @@
 //! `VICTORY_LOG_FILE=<path>`: every line is added to that file too, without
 //! colours (`victory play` names one for each start).
 
+use std::io::Write as _;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt;
@@ -51,7 +52,7 @@ pub fn init(default_level: &str) {
             tracing_subscriber::fmt::layer()
                 .with_target(true)
                 .with_ansi(false)
-                .with_writer(std::sync::Mutex::new(file))
+                .with_writer(Lines::to(Box::new(file), "victory-log-file"))
         });
     let _ = tracing_subscriber::registry()
         .with(CAP)
@@ -59,8 +60,141 @@ pub fn init(default_level: &str) {
         .with(
             tracing_subscriber::fmt::layer()
                 .with_target(true)
-                .with_writer(std::io::stderr),
+                .with_writer(Lines::to(Box::new(std::io::stderr()), "victory-log")),
         )
         .with(file)
         .try_init();
+}
+
+/// Where log lines go: a thread of its own writes them (the window, a pipe
+/// that a launcher reads, a file), so that a thread that logs never waits for
+/// that (`VICTORY_LOG_SYNC=1`: written by the thread that logs, as before).
+///
+/// The window and the launcher's pipe take a line at their own speed; a
+/// burst of lines (one for every shader and pipeline made while a new part
+/// of a title loads) held the threads that logged them, the submitting
+/// thread among them, until the reader took them. At most [`QUEUED`] lines
+/// wait; past that a line below a warning is left out (counted, and said
+/// when the writer has caught up), and a warning or an error waits for room.
+#[derive(Clone)]
+struct Lines {
+    to: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    sync: Option<std::sync::Arc<std::sync::Mutex<Box<dyn std::io::Write + Send>>>>,
+}
+
+/// Lines waiting for a writer thread at most.
+const QUEUED: usize = 8192;
+
+/// Lines left out since the writer last said so.
+static LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl Lines {
+    fn to(mut out: Box<dyn std::io::Write + Send>, name: &str) -> Lines {
+        if std::env::var_os("VICTORY_LOG_SYNC").is_some_and(|v| v == "1") {
+            return Lines { to: None, sync: Some(std::sync::Arc::new(std::sync::Mutex::new(out))) };
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(QUEUED);
+        let spawned = std::thread::Builder::new().name(name.to_owned()).spawn(move || {
+            while let Ok(line) = rx.recv() {
+                let _ = out.write_all(&line);
+                // What came meanwhile, then one flush.
+                while let Ok(more) = rx.try_recv() {
+                    let _ = out.write_all(&more);
+                }
+                let left_out = LEFT_OUT.swap(0, std::sync::atomic::Ordering::Relaxed);
+                if left_out > 0 {
+                    let _ = writeln!(out, "({left_out} log lines left out: the window or file took them slower than they came)");
+                }
+                let _ = out.flush();
+            }
+        });
+        match spawned {
+            Ok(_) => Lines { to: Some(tx), sync: None },
+            // No thread: written where they are made, as before.
+            Err(_) => Lines { to: None, sync: Some(std::sync::Arc::new(std::sync::Mutex::new(Box::new(std::io::stderr())))) },
+        }
+    }
+}
+
+/// One line, sent when the formatter is done with it.
+struct Line {
+    lines: Lines,
+    bytes: Vec<u8>,
+    /// A warning or an error: waits for room rather than being left out.
+    keep: bool,
+}
+
+impl std::io::Write for Line {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for Line {
+    fn drop(&mut self) {
+        if self.bytes.is_empty() {
+            return;
+        }
+        let bytes = std::mem::take(&mut self.bytes);
+        if let Some(sync) = &self.lines.sync {
+            let mut out = sync.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = out.write_all(&bytes);
+            let _ = out.flush();
+            return;
+        }
+        let Some(to) = &self.lines.to else { return };
+        let sent = if self.keep {
+            to.send(bytes).is_ok()
+        } else {
+            !matches!(to.try_send(bytes), Err(std::sync::mpsc::TrySendError::Full(_)))
+        };
+        if !sent {
+            LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Lines {
+    type Writer = Line;
+    fn make_writer(&'a self) -> Line {
+        Line { lines: self.clone(), bytes: Vec::new(), keep: true }
+    }
+    fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Line {
+        Line { lines: self.clone(), bytes: Vec::new(), keep: *meta.level() <= tracing::Level::WARN }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_line_is_written_whole_by_the_thread() {
+    use std::io::Write as _;
+    #[derive(Clone, Default)]
+    struct Seen(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Seen {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let seen = Seen::default();
+    let lines = Lines::to(Box::new(seen.clone()), "test-log");
+    {
+        let mut line = Line { lines: lines.clone(), bytes: Vec::new(), keep: true };
+        write!(line, "one ").unwrap();
+        writeln!(line, "line").unwrap();
+    }
+    for _ in 0..200 {
+        if !seen.0.lock().unwrap().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(seen.0.lock().unwrap().as_slice(), b"one line\n");
 }
