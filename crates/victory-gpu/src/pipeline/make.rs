@@ -689,6 +689,7 @@ fn workers() -> bool {
                     }
                     loop {
                         let p = next(screens_only);
+                        let _turn = CommitGate::enter();
                         p.make();
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -712,6 +713,78 @@ fn workers() -> bool {
     })
 }
 
+/// How many pipeline workers may run the driver's compiler at once for the
+/// system's commit left (bytes): every worker above 6 GiB, two from there,
+/// one under 3 GiB. Each compile holds the driver's compiler memory; on a
+/// PC with 32 GB of RAM and an 8 GB card, a dozen of them at once while a
+/// title loads its first scene took the system's commit to its limit and
+/// the title's next allocation failed (access violation, 4 GB of commit
+/// left at the last memory line). `VICTORY_PIPELINE_COMMIT_GATE=0`: none.
+fn compiles_allowed(commit_left: u64) -> usize {
+    const GIB: u64 = 1 << 30;
+    match commit_left {
+        n if n >= 6 * GIB => usize::MAX,
+        n if n >= 3 * GIB => 2,
+        _ => 1,
+    }
+}
+
+/// The system's commit left (bytes), `None` if Windows does not say.
+#[cfg(windows)]
+fn commit_left() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data; zero is a valid value.
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a plain query into our own struct.
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.ullAvailPageFile)
+}
+
+/// A worker's turn at the compiler while commit is short ([`compiles_allowed`]).
+struct CommitGate;
+
+/// Compiles running now, and those that waited for commit since the start.
+static COMPILING: AtomicU64 = AtomicU64::new(0);
+static COMMIT_WAITS: AtomicU64 = AtomicU64::new(0);
+
+impl CommitGate {
+    fn enter() -> CommitGate {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_COMMIT_GATE").is_none_or(|v| v != "0")) {
+            let mut waited = false;
+            loop {
+                let allowed = commit_left().map_or(usize::MAX, compiles_allowed) as u64;
+                let now = COMPILING.load(Ordering::Acquire);
+                if now < allowed
+                    && COMPILING.compare_exchange(now, now + 1, Ordering::AcqRel, Ordering::Acquire).is_ok()
+                {
+                    break;
+                }
+                if !waited {
+                    waited = true;
+                    if COMMIT_WAITS.fetch_add(1, Ordering::Relaxed).is_power_of_two() {
+                        tracing::warn!(
+                            commit_left_mib = commit_left().unwrap_or(0) >> 20,
+                            allowed,
+                            "pipeline workers held back: the system's commit is short (VICTORY_PIPELINE_COMMIT_GATE=0 turns it off)"
+                        );
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        } else {
+            COMPILING.fetch_add(1, Ordering::AcqRel);
+        }
+        CommitGate
+    }
+}
+
+impl Drop for CommitGate {
+    fn drop(&mut self) {
+        COMPILING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// The most pipelines waiting at once since the workers last ran out.
 static PEAK: AtomicU64 = AtomicU64::new(0);
 
@@ -733,6 +806,17 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compiles_are_held_back_when_commit_is_short() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(compiles_allowed(16 * GIB), usize::MAX);
+        assert_eq!(compiles_allowed(6 * GIB), usize::MAX);
+        assert_eq!(compiles_allowed(4 * GIB), 2);
+        assert_eq!(compiles_allowed(3 * GIB), 2);
+        assert_eq!(compiles_allowed(2 * GIB), 1);
+        assert_eq!(compiles_allowed(0), 1);
+    }
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
