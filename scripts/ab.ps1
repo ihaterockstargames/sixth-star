@@ -176,8 +176,11 @@ function Get-Overrides([string]$name) {
         }
         '^victorynvx?$' {
             $exe = if ($env:VICTORYNV_EXE) { $env:VICTORYNV_EXE } else { Join-Path (Split-Path -Parent $repo) 'vendor\vnv-target\release\victory.exe' }
-            # scripts\play-foxhound.ps1 of VIctory-NVIDIA d4b5d51, its $settings
-            # without DLSS (no NVIDIA files here) and frame generation, -Fps 1000.
+            # The generic settings of VIctory-NVIDIA d4b5d51's launcher
+            # (apps/victory/src/play.rs) without DLSS (no NVIDIA files here) and
+            # frame generation, no frame cap. With rays missing structures the
+            # title's builder never made (BVH_MISS: garbage light, purple, where
+            # they were walked) and single bad shader values caught (NAN_SCRUB).
             $o = [ordered]@{
                 RUNTIME_EXE = $exe; RUNTIME_SHADERS = 'preload'; CONSOLE = $(if ($name -eq 'victorynvx') { 'series-x' } else { 'series-s' })
                 VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
@@ -185,8 +188,8 @@ function Get-Overrides([string]$name) {
                 VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
                 VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
                 VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'; VICTORY_SOFT_VIEWS = 'copies'
-                VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '0'
-                VICTORY_TEXTURE_STAGE_MS = '32'; VICTORY_LEVELS_ON_DEMAND = '0'
+                VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '1'
+                VICTORY_TEXTURE_STAGE_MS = '24'; VICTORY_LEVELS_ON_DEMAND = '0'
                 VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '0'; VICTORY_TABLED_REREAD = '1'
                 VICTORY_QUEUE_HOST_TEXTURES = '0'
                 VICTORY_HEAP_SYNC_FIRST = '1'; VICTORY_SYNC_IN_PLACE = '1'; VICTORY_SPANS_QUICK = '1'; VICTORY_SYNC_FINE = '1'
@@ -195,7 +198,7 @@ function Get-Overrides([string]$name) {
                 VICTORY_EARLY_DEPTH = '1'; VICTORY_PIPELINE_BOOK = '1'
                 VICTORY_PIPELINE_LOWEST = '0'; VICTORY_PIPELINE_WORKERS = '12'; VICTORY_PIPELINE_SLOW = '0'
                 VICTORY_SLOT_EVICT = '1'; VICTORY_ALLOCATOR_TRIM = '1'; VICTORY_BUDGET_PACK = '1'
-                VICTORY_FRAME_INTERVAL_MS = '0'
+                VICTORY_FRAME_INTERVAL_MS = '0'; VICTORY_BVH_MISS = '1'; VICTORY_NAN_SCRUB = '1'
             }
             if ($name -eq 'victorynvx') { $o.VICTORY_NATIVE_1440P = '1' }
             return $o
