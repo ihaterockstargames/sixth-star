@@ -59,11 +59,24 @@ The title is loaded as a normal Windows PE image. Every import is resolved in th
 
 ### Current results on the test title
 
+At a glance (the experimental runtime, [`exp/vnv-runtime`](https://github.com/ihaterockstargames/sixth-star/tree/exp/vnv-runtime); self-reported, measured by the maintainer on the machine below, from the maintainer's own dump of a current Xbox Series X|S GDK title):
+
+| Milestone | State | Evidence |
+|---|---|---|
+| Executable runs | ✅ | the title's own x86-64 code runs natively, its imports bound by the loader |
+| First frame | ✅ | rendered through the D3D12 layer and the shader translator |
+| Main menu | ✅ | the title's menus, navigated with a pad |
+| In the world | ✅ | the world loads and is drawn: lit scenes, faces and textures right in the opening part |
+| Player in control | ✅ | the player moves the character in the world (low frame rate, drops while the camera turns) |
+| Performance | 🟡 **19.6 FPS** | median of gameplay frames, 50.9 ms/frame, 3,787 draws/frame (`ab.bat`, 5-minute run) |
+| Stability | 🟡 | two 5-minute sessions without a crash; crash causes found since: memory exhausted by pipelines made during play (fixed in the launcher) and the title's own 30 s watchdog during long stalls (a fix in testing) |
+| Tests | ✅ | `cargo test --workspace`: more than 1,000 tests passing (loader, console APIs, D3D12 layer, shader translator, formats) |
+
 Two runtimes, measured on the same machine on 2026-11-29 with `ab.bat` (rendered frames only, no frame generation, no upscaler from NVIDIA or AMD; gameplay = frame lines with 200 or more draws, from 120 s into the run, median):
 
 | | Experimental runtime ([`exp/vnv-runtime`](https://github.com/ihaterockstargames/sixth-star/tree/exp/vnv-runtime)) | Main runtime (`main`) |
 |---|---|---|
-| Stage | **In the world**, the player in control; **not playable yet** (below 20 FPS) | In the world; not playable |
+| Stage | **In the world**, the player in control; not comfortable to play yet (below 20 FPS, drops) | In the world; not playable |
 | Gameplay frame rate | **19.6 FPS** (50.9 ms/frame), 3,787 draws/frame; 16.9 FPS (59.0 ms) earlier that day | 1.8 FPS (541.5 ms/frame), 4,157 draws/frame |
 | Picture | lit scenes, faces and textures right in the opening part; frame drops when the camera moves | washed-out or dark, banded lighting |
 | Stability | two 5-minute sessions ended by the script, no crash; an earlier run crashed after 93 s while loading (system commit nearly exhausted; fixed in `exp/vnv-runtime` by holding pipeline compiles back when commit runs short) | a 4-minute session, no crash |
@@ -93,7 +106,7 @@ copy tools\launcher\target\release\sixth-star-launcher.exe target\release\
 target\release\sixth-star-launcher.exe
 ```
 
-Choose the title's executable (and its package folder, if the DLLs and data are elsewhere), Series S or X, a frame rate cap, DLSS upscaling or frame generation (frame generation shows more frames than are rendered: the title still reacts at the rendered rate), and the runtime's settings; it suggests them from your graphics card, memory and threads. "Prepare shaders" builds shaders and pipelines ahead (once per translator and driver; long the first time), "Play" starts the title. It downloads nothing: DLSS and FSR need NVIDIA's Streamline files and AMD's FidelityFX DLLs, which you get from them.
+Choose the title's executable (and its package folder, if the DLLs and data are elsewhere), Series S or X, a frame rate cap, DLSS upscaling or frame generation (frame generation shows more frames than are rendered: the title still reacts at the rendered rate), and the runtime's settings; it suggests them from your graphics card, memory and threads. "Prepare shaders" builds shaders and pipelines ahead (once per translator and driver; long the first time), "Play" starts the title. DLSS and FSR need NVIDIA's Streamline files and AMD's FidelityFX DLLs: the launcher's Download buttons fetch them from NVIDIA's and AMD's own GitHub releases, only when you press them, and keep them only when they carry the vendor's signature. Nothing of theirs is in this repository.
 
 With `main`'s launcher, set `RUNTIME_EXE` to it in your `run.config.bat`, or measure it the way the figures above were measured: `ab.bat -Configs victorynv` from a `main` checkout, with `VICTORYNV_EXE` naming the new build (`scripts\ab.ps1` lists every setting it uses: Series S, no frame cap). Directly: `sixth-star.exe run --package <package folder> --console series-s --execute <title executable>`.
 
