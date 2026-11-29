@@ -41,8 +41,8 @@ pub mod icon {
     pub const GAUGE: &str = "\u{EC4A}";
     pub const PROMPT: &str = "\u{E756}";
     pub const INFO: &str = "\u{E946}";
-    pub const PLAY: &str = "\u{E768}";
-    pub const STOP: &str = "\u{E71A}";
+    pub const PLAY: &str = "\u{F5B0}";
+    pub const STOP: &str = "\u{E73B}";
     pub const CHIP: &str = "\u{E950}";
     pub const DOWNLOAD: &str = "\u{E896}";
     pub const SETTINGS: &str = "\u{E713}";
@@ -56,6 +56,11 @@ pub fn display(size: f32) -> FontId {
 /// The name: heavy and slanted.
 pub fn logo(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("logo".into()))
+}
+
+/// Button lettering: heavy and slanted, always Windows' own.
+pub fn button(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("button".into()))
 }
 
 pub fn icons(size: f32) -> FontId {
@@ -83,6 +88,7 @@ fn install_fonts(ctx: &egui::Context) {
     let heading = load("heading", &["seguisb.ttf", "bahnschrift.ttf"]);
     let glyphs = load("glyphs", &["SegoeIcons.ttf", "segmdl2.ttf"]);
     let system_heavy = own.is_none() && load("heavy", &["seguibli.ttf", "seguibl.ttf"]);
+    let buttons = load("buttons", &["seguibli.ttf", "seguibl.ttf"]);
     let heavy = match own {
         Some(bytes) => {
             fonts.font_data.insert("heavy".to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
@@ -105,6 +111,7 @@ fn install_fonts(ctx: &egui::Context) {
     fonts.families.insert(FontFamily::Name("display".into()), with(heading.then_some("heading")));
     fonts.families.insert(FontFamily::Name("logo".into()), with(heavy.then_some("heavy")));
     fonts.families.insert(FontFamily::Name("icons".into()), with(glyphs.then_some("glyphs")));
+    fonts.families.insert(FontFamily::Name("button".into()), with(buttons.then_some("buttons")));
     ctx.set_fonts(fonts);
 }
 
@@ -377,31 +384,38 @@ pub fn primary(ui: &mut Ui, glyph: &str, text: &str, enabled: bool) -> Response 
     if hover {
         painter.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.5_f32, INK.gamma_multiply(0.7)), egui::StrokeKind::Inside);
     }
-    let ink = if enabled { ON_ACCENT } else { MUTED };
-    let glyph_w = 26.0;
-    let label = painter.layout_no_wrap(text.to_owned(), FontId::new(21.0, FontFamily::Name("logo".into())), ink);
+    let ink = if enabled { Color32::WHITE } else { MUTED };
+    let glyph_w = 30.0;
+    let label = painter.layout_no_wrap(text.to_owned(), button(21.0), ink);
+    let shadow = painter.layout_no_wrap(text.to_owned(), button(21.0), Color32::from_black_alpha(70));
     let total = glyph_w + label.size().x;
     let start = rect.center().x - total / 2.0;
-    painter.text(Pos2::new(start, rect.center().y), egui::Align2::LEFT_CENTER, glyph, icons(18.0), ink);
-    painter.galley(Pos2::new(start + glyph_w, rect.center().y - label.size().y / 2.0), label, ink);
+    let mid = rect.center().y;
+    painter.text(Pos2::new(start, mid), egui::Align2::LEFT_CENTER, glyph, icons(19.0), ink);
+    let at = Pos2::new(start + glyph_w, mid - label.size().y / 2.0);
+    painter.galley(at + Vec2::new(1.0, 1.5), shadow, Color32::from_black_alpha(70));
+    painter.galley(at, label, ink);
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// A second action beside the main one: dark, outlined, with an icon.
+/// A second action beside the main one: the same size and lettering as the
+/// main one, dark and outlined.
 pub fn secondary(ui: &mut Ui, glyph: &str, text: &str, enabled: bool) -> Response {
-    let colour = if enabled { INK } else { MUTED };
-    let job = {
-        let mut job = egui::text::LayoutJob::default();
-        job.append(glyph, 0.0, egui::TextFormat { font_id: icons(18.0), color: colour, valign: egui::Align::Center, ..Default::default() });
-        job.append(text, 12.0, egui::TextFormat { font_id: display(17.0), color: colour, valign: egui::Align::Center, ..Default::default() });
-        job
-    };
-    let button = egui::Button::new(job)
-        .fill(Color32::from_black_alpha(110))
-        .stroke(Stroke::new(1.0_f32, INK.gamma_multiply(0.3)))
-        .corner_radius(CornerRadius::same(9))
-        .min_size(Vec2::new(0.0, 52.0));
-    ui.add_enabled(enabled, button).on_hover_cursor(egui::CursorIcon::PointingHand)
+    let size = Vec2::new(250.0, 52.0);
+    let (rect, response) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+    let painter = ui.painter();
+    let hover = enabled && response.hovered();
+    painter.rect_filled(rect, CornerRadius::same(9), if hover { Color32::from_black_alpha(150) } else { Color32::from_black_alpha(110) });
+    painter.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0_f32, INK.gamma_multiply(if hover { 0.6 } else { 0.3 })), egui::StrokeKind::Inside);
+    let ink = if enabled { INK } else { MUTED };
+    let glyph_w = 30.0;
+    let label = painter.layout_no_wrap(text.to_owned(), button(18.0), ink);
+    let total = glyph_w + label.size().x;
+    let start = rect.center().x - total / 2.0;
+    let mid = rect.center().y;
+    painter.text(Pos2::new(start, mid), egui::Align2::LEFT_CENTER, glyph, icons(18.0), ink);
+    painter.galley(Pos2::new(start + glyph_w, mid - label.size().y / 2.0), label, ink);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// A plain button for cards and rows.
