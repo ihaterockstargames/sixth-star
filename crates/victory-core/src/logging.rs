@@ -57,6 +57,7 @@ pub fn init(default_level: &str) {
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
+        .with(tracing_subscriber::filter::filter_fn(few))
         .with(
             tracing_subscriber::fmt::layer()
                 .with_target(true)
@@ -197,4 +198,31 @@ fn a_line_is_written_whole_by_the_thread() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert_eq!(seen.0.lock().unwrap().as_slice(), b"one line\n");
+}
+
+/// Plain builds log as little as they can: a place in the code that logged
+/// [`FIRST`] lines logs one every five seconds after that; errors always. The lines a
+/// runtime sums up every five seconds go on as before. Diagnostics builds,
+/// and `VICTORY_LOG_ALL=1`, log every line.
+fn few(meta: &tracing::Metadata<'_>) -> bool {
+    const FIRST: u32 = 20;
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if cfg!(feature = "diagnostics")
+        || !meta.is_event()
+        || *meta.level() == tracing::Level::ERROR
+        || *ALL.get_or_init(|| std::env::var_os("VICTORY_LOG_ALL").is_some_and(|v| v == "1"))
+    {
+        return true;
+    }
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static SEEN: std::sync::Mutex<Option<std::collections::HashMap<usize, (u32, u64)>>> = std::sync::Mutex::new(None);
+    let now = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let (count, last) = seen.get_or_insert_with(Default::default).entry(std::ptr::from_ref(meta) as usize).or_insert((0, 0));
+    *count = count.saturating_add(1);
+    if *count <= FIRST || now.saturating_sub(*last) >= 5000 {
+        *last = now;
+        return true;
+    }
+    false
 }

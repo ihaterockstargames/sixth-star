@@ -4175,42 +4175,7 @@ impl RelayBack {
 
 /// For the frame-rate line, with [`late`]: what the line of flights did
 /// per frame since the last one.
-/// Diagnostics builds: buffers made, by the line that asked and the kind,
-/// since the last frame-rate line ([`made_by_line`]).
-#[cfg(feature = "diagnostics")]
-static MADE_BY: Mutex<Option<std::collections::HashMap<(&'static std::panic::Location<'static>, &'static str), (u64, u64)>>> =
-    Mutex::new(None);
-
-/// Notes a buffer of `size` bytes made for the caller's caller chain's first
-/// line outside the buffer constructors (`#[track_caller]`).
-#[cfg(feature = "diagnostics")]
-#[track_caller]
-pub(crate) fn made_by(kind: &'static str, size: u64) {
-    let at = std::panic::Location::caller();
-    let mut map = MADE_BY.lock().unwrap_or_else(|e| e.into_inner());
-    let e = map.get_or_insert_with(Default::default).entry((at, kind)).or_default();
-    *e = (e.0 + 1, e.1 + size);
-}
-
-/// The lines that made the most buffers since the last frame-rate line.
-#[cfg(feature = "diagnostics")]
-fn made_by_line(frames: f64) {
-    let Some(map) = MADE_BY.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-        return;
-    };
-    let mut all: Vec<_> = map.into_iter().collect();
-    all.sort_unstable_by_key(|(_, (n, bytes))| std::cmp::Reverse((*bytes, *n)));
-    let most: Vec<String> = all
-        .iter()
-        .take(6)
-        .map(|((at, kind), (n, bytes))| format!("{:.1}/frame {kind} {:.1} MB/frame at {}:{}", *n as f64 / frames, *bytes as f64 / frames / 1e6, at.file(), at.line()))
-        .collect();
-    tracing::info!("buffers made per frame, by the line that asked: {}", most.join("; "));
-}
-
 fn late_line(frames: f64) {
-    #[cfg(feature = "diagnostics")]
-    made_by_line(frames);
     {
         let [n, bytes, _] = &crate::list::COPIES_FROM_COPIES;
         let (n, bytes) = (n.swap(0, Ordering::Relaxed) as f64, bytes.swap(0, Ordering::Relaxed) as f64);
@@ -9644,7 +9609,6 @@ impl Host {
         }
     }
 
-    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // (cut from a block, if it is small enough: `crate::pool::cpu_buffer`)
         if let Some(cut) = crate::pool::cpu_buffer(&self.device, crate::pool::CpuBuffer::Upload, size) {
@@ -9654,12 +9618,9 @@ impl Host {
     }
 
     /// [`Host::upload_buffer`] as an allocation of its own.
-    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn upload_buffer_own(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
-        #[cfg(feature = "diagnostics")]
-        made_by("upload", size);
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_UPLOAD,
             ..Default::default()
@@ -9716,12 +9677,9 @@ impl Host {
     /// (implicitly promotable to `COPY_SOURCE` / `SRV` / `CBV` and decaying
     /// back to `COMMON` after each submission). Lets CPU upload fills hit L3
     /// cache instead of bypassing it through write-combined `UPLOAD` memory.
-    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn writeback_upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
-        #[cfg(feature = "diagnostics")]
-        made_by("upload", size);
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
