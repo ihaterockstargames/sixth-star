@@ -10,6 +10,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod hardware;
+mod theme;
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
@@ -368,9 +369,9 @@ impl App {
 
 fn path_row(ui: &mut egui::Ui, label: &str, value: &mut String, folder: bool, filter: Option<(&str, &[&str])>) {
     ui.horizontal(|ui| {
-        ui.label(label);
-        ui.add(egui::TextEdit::singleline(value).desired_width(420.0));
-        if ui.button("Choose…").clicked() {
+        theme::field_label(ui, label);
+        ui.add(egui::TextEdit::singleline(value).desired_width(ui.available_width() - 96.0));
+        if ui.button("Browse…").clicked() {
             let mut dialog = rfd::FileDialog::new();
             if let Some((name, ext)) = filter {
                 dialog = dialog.add_filter(name, ext);
@@ -389,137 +390,156 @@ impl eframe::App for App {
         if running {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if ui.add_enabled(!running, egui::Button::new("▶ Play")).clicked() {
-                    self.play();
-                }
-                if ui.add_enabled(!running, egui::Button::new("Prepare shaders")).clicked() {
-                    self.prepare();
-                }
-                if ui.add_enabled(running, egui::Button::new("Stop")).clicked()
-                    && let Some(child) = &mut self.child
-                {
-                    let _ = child.kill();
-                }
-                if ui.button("Save").clicked() {
-                    self.s.save();
-                    self.status = format!("Saved to {}.", settings_file().display());
-                }
-                ui.label(&self.status);
-            });
-        });
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.heading("Sixth Star");
-                ui.label("Runs your own dump of an Xbox Series (GDK) title. No game files are included or downloaded.");
-                ui.separator();
-
-                ui.strong("Title");
-                path_row(ui, "Executable", &mut self.s.title_exe, false, Some(("Executable", &["exe"])));
-                path_row(ui, "Package folder", &mut self.s.package, true, None);
-                ui.small("The package folder holds the title's DLLs, manifest and data. Empty: the executable's folder.");
-                ui.separator();
-
-                ui.strong("This PC");
-                ui.label(format!(
-                    "{} · {} MB video memory · {} GB RAM · {} threads",
-                    if self.hw.gpu.is_empty() { "no graphics card found" } else { &self.hw.gpu },
-                    self.hw.vram_mb,
-                    self.hw.ram_mb.div_ceil(1024),
-                    self.hw.threads
-                ));
-                for note in &self.suggestion.notes {
-                    ui.small(format!("• {note}"));
-                }
-                if ui.button("Use the suggested settings").clicked() {
-                    self.apply_suggestion();
-                }
-                ui.separator();
-
-                ui.strong("Picture");
+        egui::TopBottomPanel::bottom("actions")
+            .frame(egui::Frame::new().fill(theme::CARD).inner_margin(egui::Margin::symmetric(18, 12)))
+            .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Console");
-                    ui.radio_value(&mut self.s.series_s, true, "Xbox Series S (lighter)");
-                    ui.radio_value(&mut self.s.series_s, false, "Xbox Series X");
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Frame rate cap");
-                    for (cap, name) in [(0, "none"), (30, "30"), (40, "40"), (60, "60")] {
-                        ui.radio_value(&mut self.s.fps_cap, cap, name);
+                    if theme::big_button(ui, "▶  PLAY", theme::PINK, !running) {
+                        self.play();
                     }
+                    if theme::big_button(ui, "Prepare shaders", theme::VIOLET, !running) {
+                        self.prepare();
+                    }
+                    if running && theme::big_button(ui, "■  Stop", egui::Color32::from_rgb(0x55, 0x22, 0x44), true)
+                        && let Some(child) = &mut self.child
+                    {
+                        let _ = child.kill();
+                    }
+                    if ui.button("Save").clicked() {
+                        self.s.save();
+                        self.status = format!("Saved to {}.", settings_file().display());
+                    }
+                    ui.add_space(6.0);
+                    let colour = if running { theme::CYAN } else { theme::MUTED };
+                    ui.label(egui::RichText::new(&self.status).color(colour));
                 });
-                ui.horizontal(|ui| {
-                    ui.add_enabled(self.hw.rtx, egui::Checkbox::new(&mut self.s.dlss, "DLSS upscaling"));
-                    egui::ComboBox::from_id_salt("dlss_mode").selected_text(&self.s.dlss_mode).show_ui(ui, |ui| {
-                        for mode in ["dlaa", "quality", "balanced", "performance", "ultraperformance"] {
-                            ui.selectable_value(&mut self.s.dlss_mode, mode.to_owned(), mode);
+            });
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::NIGHT)).show(ctx, |ui| {
+            theme::header(ui, "A compatibility layer for Xbox Series titles · your own dump, no game files included");
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
+                    theme::card(ui, "Title", |ui| {
+                        path_row(ui, "Executable", &mut self.s.title_exe, false, Some(("Executable", &["exe"])));
+                        path_row(ui, "Package folder", &mut self.s.package, true, None);
+                        theme::note(ui, "The package folder holds the title's DLLs, manifest and data. Empty: the executable's folder.");
+                    });
+
+                    theme::card(ui, "This PC", |ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}   ·   {} MB video memory   ·   {} GB RAM   ·   {} threads",
+                                if self.hw.gpu.is_empty() { "no graphics card found" } else { &self.hw.gpu },
+                                self.hw.vram_mb,
+                                self.hw.ram_mb.div_ceil(1024),
+                                self.hw.threads
+                            ))
+                            .color(theme::CYAN)
+                            .strong(),
+                        );
+                        for n in &self.suggestion.notes {
+                            theme::note(ui, format!("•  {n}"));
+                        }
+                        if ui.button("Use the suggested settings").clicked() {
+                            self.apply_suggestion();
                         }
                     });
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Frame generation");
-                    ui.radio_value(&mut self.s.framegen, FrameGen::Off, "off");
-                    ui.add_enabled_ui(self.hw.rtx40_or_later, |ui| {
-                        ui.radio_value(&mut self.s.framegen, FrameGen::Dlss, "DLSS (RTX 40+)");
-                    });
-                    ui.radio_value(&mut self.s.framegen, FrameGen::Fsr, "AMD FSR 3 (2x)");
-                    if self.s.framegen == FrameGen::Dlss {
-                        ui.add(egui::DragValue::new(&mut self.s.framegen_x).range(2..=6).suffix("x"));
-                    }
-                });
-                ui.small(
-                    "Frame generation shows frames between rendered ones: 20 rendered can show as 40, but the title reacts at 20, \
-                     with a little more delay. Not yet tested with this runtime on a title. DLSS and FSR need NVIDIA's \
-                     Streamline files and AMD's FidelityFX DLLs, which you get from them; this program downloads nothing.",
-                );
-                if self.s.dlss || self.s.framegen == FrameGen::Dlss {
-                    path_row(ui, "Streamline folder", &mut self.s.streamline_dir, true, None);
-                }
-                if self.s.framegen == FrameGen::Fsr {
-                    path_row(ui, "FidelityFX folder", &mut self.s.fidelityfx_dir, true, None);
-                }
-                ui.separator();
 
-                ui.collapsing("Performance and memory", |ui| {
-                    ui.checkbox(&mut self.s.thin, "Translate the title's command lists on several threads");
-                    ui.checkbox(&mut self.s.copy_runs, "Title memory copies on several threads");
-                    ui.checkbox(&mut self.s.bury_thread, "Release GPU objects on a thread of their own");
-                    ui.horizontal(|ui| {
-                        ui.label("Pipeline compiles at once");
-                        ui.add(egui::DragValue::new(&mut self.s.pipeline_workers).range(1..=16));
-                        ui.small("(fewer with 32 GB of RAM or less; they are held back anyway when memory runs short)");
+                    theme::card(ui, "Picture", |ui| {
+                        ui.horizontal(|ui| {
+                            theme::field_label(ui, "Console");
+                            ui.selectable_value(&mut self.s.series_s, true, "Xbox Series S  ·  lighter");
+                            ui.selectable_value(&mut self.s.series_s, false, "Xbox Series X");
+                        });
+                        ui.horizontal(|ui| {
+                            theme::field_label(ui, "Frame rate cap");
+                            for (cap, name) in [(0, "none"), (30, "30"), (40, "40"), (60, "60")] {
+                                ui.selectable_value(&mut self.s.fps_cap, cap, name);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            theme::field_label(ui, "Upscaling");
+                            ui.add_enabled(self.hw.rtx, egui::Checkbox::new(&mut self.s.dlss, "DLSS"));
+                            ui.add_enabled_ui(self.s.dlss, |ui| {
+                                egui::ComboBox::from_id_salt("dlss_mode").selected_text(&self.s.dlss_mode).show_ui(ui, |ui| {
+                                    for mode in ["dlaa", "quality", "balanced", "performance", "ultraperformance"] {
+                                        ui.selectable_value(&mut self.s.dlss_mode, mode.to_owned(), mode);
+                                    }
+                                });
+                            });
+                        });
+                        ui.horizontal(|ui| {
+                            theme::field_label(ui, "Frame generation");
+                            ui.selectable_value(&mut self.s.framegen, FrameGen::Off, "off");
+                            ui.add_enabled_ui(self.hw.rtx40_or_later, |ui| {
+                                ui.selectable_value(&mut self.s.framegen, FrameGen::Dlss, "DLSS · RTX 40+");
+                            });
+                            ui.selectable_value(&mut self.s.framegen, FrameGen::Fsr, "AMD FSR 3 · 2x");
+                            if self.s.framegen == FrameGen::Dlss {
+                                ui.add(egui::DragValue::new(&mut self.s.framegen_x).range(2..=6).suffix("x"));
+                            }
+                        });
+                        theme::note(
+                            ui,
+                            "Frame generation shows frames between rendered ones: 20 rendered can show as 40, but the title reacts at 20, \
+                             with a little more delay. Not yet tested with this runtime on a title. DLSS and FSR need NVIDIA's Streamline \
+                             files and AMD's FidelityFX DLLs, which you get from them; this program downloads nothing.",
+                        );
+                        if self.s.dlss || self.s.framegen == FrameGen::Dlss {
+                            path_row(ui, "Streamline folder", &mut self.s.streamline_dir, true, None);
+                        }
+                        if self.s.framegen == FrameGen::Fsr {
+                            path_row(ui, "FidelityFX folder", &mut self.s.fidelityfx_dir, true, None);
+                        }
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("Buffers kept on the card from");
-                        ui.add(egui::DragValue::new(&mut self.s.card_buffers_min_kb).range(4..=65536).suffix(" KiB"));
-                        ui.small("(smaller ones stay in the PC's memory)");
+
+                    theme::card(ui, "Performance and memory", |ui| {
+                        ui.checkbox(&mut self.s.thin, "Translate the title's command lists on several threads");
+                        ui.checkbox(&mut self.s.copy_runs, "Title memory copies on several threads");
+                        ui.checkbox(&mut self.s.bury_thread, "Release GPU objects on a thread of their own");
+                        ui.horizontal(|ui| {
+                            ui.label("Pipeline compiles at once");
+                            ui.add(egui::DragValue::new(&mut self.s.pipeline_workers).range(1..=16));
+                            theme::note(ui, "fewer with 32 GB of RAM or less; held back anyway when memory runs short");
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Buffers kept on the card from");
+                            ui.add(egui::DragValue::new(&mut self.s.card_buffers_min_kb).range(4..=65536).suffix(" KiB"));
+                            theme::note(ui, "smaller ones stay in the PC's memory");
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Upload buffers kept for reuse");
+                            ui.add(egui::DragValue::new(&mut self.s.upload_pool_mb).range(0..=4096).suffix(" MiB"));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Write-tracking askings joined across");
+                            ui.add(egui::DragValue::new(&mut self.s.ask_gap_mb).range(1..=1024).suffix(" MiB"));
+                        });
+                        ui.checkbox(&mut self.s.log_all, "Log every line (slower; for reports)");
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("Upload buffers kept for reuse");
-                        ui.add(egui::DragValue::new(&mut self.s.upload_pool_mb).range(0..=4096).suffix(" MiB"));
+
+                    theme::card(ui, "Runtime and folders", |ui| {
+                        path_row(ui, "Runtime", &mut self.s.runtime_exe, false, Some(("Executable", &["exe"])));
+                        theme::note(ui, "Empty: sixth-star.exe beside this launcher.");
+                        path_row(ui, "Cache", &mut self.s.cache_dir, true, None);
+                        path_row(ui, "Saves and data", &mut self.s.data_dir, true, None);
+                        path_row(ui, "Extra settings", &mut self.s.extra_settings, false, None);
+                        theme::note(ui, "KEY=VALUE lines (or set \"KEY=VALUE\"), read last: settings of your own, a title's shader lists among them.");
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("Write-tracking askings joined across");
-                        ui.add(egui::DragValue::new(&mut self.s.ask_gap_mb).range(1..=1024).suffix(" MiB"));
+
+                    theme::card(ui, "Output", |ui| {
+                        let log = self.log.lock().unwrap();
+                        egui::Frame::new().fill(egui::Color32::from_rgb(0x0b, 0x06, 0x14)).corner_radius(egui::CornerRadius::same(6)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                            egui::ScrollArea::vertical().id_salt("log").max_height(200.0).stick_to_bottom(true).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                if log.is_empty() {
+                                    theme::note(ui, "The runtime's output shows here.");
+                                }
+                                for line in log.iter() {
+                                    ui.label(egui::RichText::new(line).monospace().color(theme::MUTED));
+                                }
+                            });
+                        });
                     });
-                    ui.checkbox(&mut self.s.log_all, "Log every line (slower; for reports)");
-                });
-                ui.collapsing("Runtime and folders", |ui| {
-                    path_row(ui, "Runtime", &mut self.s.runtime_exe, false, Some(("Executable", &["exe"])));
-                    ui.small("Empty: sixth-star.exe beside this launcher.");
-                    path_row(ui, "Cache", &mut self.s.cache_dir, true, None);
-                    path_row(ui, "Saves and data", &mut self.s.data_dir, true, None);
-                    path_row(ui, "Extra settings file", &mut self.s.extra_settings, false, None);
-                    ui.small("KEY=VALUE lines (or set \"KEY=VALUE\"), read last: settings of your own, for example a title's shader lists.");
-                });
-                ui.separator();
-                ui.strong("Output");
-                let log = self.log.lock().unwrap();
-                egui::ScrollArea::vertical().id_salt("log").max_height(220.0).stick_to_bottom(true).show(ui, |ui| {
-                    for line in log.iter() {
-                        ui.monospace(line);
-                    }
                 });
             });
         });
@@ -546,10 +566,17 @@ fn main() -> eframe::Result {
         std::process::exit(code);
     }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("Sixth Star").with_inner_size([820.0, 900.0]),
+        viewport: egui::ViewportBuilder::default().with_title("Sixth Star").with_inner_size([900.0, 960.0]).with_min_inner_size([760.0, 600.0]),
         ..Default::default()
     };
-    eframe::run_native("Sixth Star", options, Box::new(|_| Ok(Box::new(App::new()))))
+    eframe::run_native(
+        "Sixth Star",
+        options,
+        Box::new(|cc| {
+            theme::apply(&cc.egui_ctx);
+            Ok(Box::new(App::new()))
+        }),
+    )
 }
 
 #[cfg(test)]
