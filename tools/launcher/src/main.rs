@@ -48,6 +48,9 @@ struct Settings {
     framegen: FrameGen,
     framegen_x: u32,
     fidelityfx_dir: String,
+    /// Series S: the FidelityFX files the title's own upscale uses; empty: a
+    /// simple (bilinear) upscale in its place, as run.bat does.
+    ffx_dir: String,
     thin: bool,
     copy_runs: bool,
     bury_thread: bool,
@@ -79,6 +82,7 @@ impl Default for Settings {
             framegen: FrameGen::Off,
             framegen_x: 2,
             fidelityfx_dir: String::new(),
+            ffx_dir: String::new(),
             thin: true,
             copy_runs: true,
             bury_thread: true,
@@ -152,6 +156,14 @@ const BASE: &[(&str, &str)] = &[
     ("VICTORY_SLOT_EVICT", "1"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
+    // As run.bat sets them. VICTORY_SHADER_OPT is part of the translator's
+    // key: unset is another key than 0, and the shaders prepared ahead
+    // (with run.bat or ab.bat) would not be found.
+    ("VICTORY_SHADER_OPT", "0"),
+    ("VICTORY_RENDER_SCALE", "1.0"),
+    ("VICTORY_AMBIENT", "0.8"),
+    ("VICTORY_AMBIENT_AIR", "1.5"),
+    ("VICTORY_AMBIENT_SPECULAR", "1"),
 ];
 
 impl Settings {
@@ -209,8 +221,19 @@ impl Settings {
         if self.log_all {
             set("VICTORY_LOG_ALL", "1".into());
         }
-        if let Some(us) = 1_000_000u32.checked_div(self.fps_cap) {
-            set("VICTORY_FRAME_INTERVAL_US", us.to_string());
+        // Our frame clock in place of the title's: 0 is no wait (unset, the
+        // title's own interval holds it at 30).
+        let interval = if self.fps_cap == 0 { "0".to_owned() } else { format!("{:.3}", 1000.0 / f64::from(self.fps_cap)) };
+        set("VICTORY_FRAME_INTERVAL_MS", interval);
+        // Series S: the title's upscale through the FidelityFX files given,
+        // else a simple one (its FSR path is not there without them).
+        if self.series_s {
+            let ffx = self.ffx_dir.trim();
+            if !ffx.is_empty() && Path::new(ffx).is_dir() {
+                set("VICTORY_FFX_DIR", ffx.to_owned());
+            } else {
+                set("VICTORY_FFX_SIMPLE", "1".into());
+            }
         }
         if self.dlss {
             set("VICTORY_DLSS", "1".into());
@@ -494,6 +517,11 @@ impl App {
         theme::row(ui, "Console", "The console the game sees. Series S asks for less video memory and suits cards with 10 GB or less.", |ui| {
             theme::segmented(ui, &mut self.s.series_s, &[(true, "Series S", true), (false, "Series X", true)]);
         });
+        if self.s.series_s {
+            theme::row(ui, "FidelityFX upscaler", "Series S: the FidelityFX files the game's own upscale uses. Without them a simple upscale is used.", |ui| {
+                path_control(ui, &mut self.s.ffx_dir, Pick::Folder, "Simple upscale", true);
+            });
+        }
     }
 
     fn graphics_tab(&mut self, ui: &mut egui::Ui) {
@@ -741,6 +769,20 @@ fn main() -> eframe::Result {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_runtime_gets_what_run_bat_gives_it() {
+        let s = super::Settings { cache_dir: std::env::temp_dir().display().to_string(), ..Default::default() };
+        let env = s.environment().unwrap();
+        let get = |k: &str| env.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("VICTORY_SHADER_OPT"), Some("0"), "the translator key of shaders prepared with run.bat");
+        assert_eq!(get("VICTORY_FRAME_INTERVAL_MS"), Some("0"));
+        assert_eq!(get("VICTORY_FFX_SIMPLE"), Some("1"));
+        let capped = super::Settings { fps_cap: 30, series_s: false, ..s };
+        let env = capped.environment().unwrap();
+        assert!(env.iter().any(|(k, v)| k == "VICTORY_FRAME_INTERVAL_MS" && v == "33.333"));
+        assert!(!env.iter().any(|(k, _)| k == "VICTORY_FFX_SIMPLE"));
+    }
+
     #[test]
     fn settings_lines_are_read_from_batch_and_plain_forms() {
         let got = super::parse_settings("@echo off\nrem a note\nset \"VICTORY_A=1,2\"\nVICTORY_B=x\n# c\n:: d\n");
