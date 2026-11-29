@@ -57,7 +57,9 @@ pub fn init(default_level: &str) {
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
-        .with(tracing_subscriber::filter::filter_fn(few))
+        .with(tracing_subscriber::filter::filter_fn(|meta| {
+            few(meta.is_event(), LevelFilter::from_level(*meta.level()) == LevelFilter::ERROR, std::ptr::from_ref(meta) as usize)
+        }))
         .with(
             tracing_subscriber::fmt::layer()
                 .with_target(true)
@@ -161,11 +163,10 @@ impl Drop for Line {
 
 impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Lines {
     type Writer = Line;
+    // A full queue leaves a line out rather than hold the thread: with
+    // [`few`] it fills only in a burst of thousands of lines at once.
     fn make_writer(&'a self) -> Line {
-        Line { lines: self.clone(), bytes: Vec::new(), keep: true }
-    }
-    fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Line {
-        Line { lines: self.clone(), bytes: Vec::new(), keep: *meta.level() <= tracing::Level::WARN }
+        Line { lines: self.clone(), bytes: Vec::new(), keep: false }
     }
 }
 
@@ -204,12 +205,14 @@ fn a_line_is_written_whole_by_the_thread() {
 /// [`FIRST`] lines logs one every five seconds after that; errors always. The lines a
 /// runtime sums up every five seconds go on as before. Diagnostics builds,
 /// and `VICTORY_LOG_ALL=1`, log every line.
-fn few(meta: &tracing::Metadata<'_>) -> bool {
+/// `event`: the callsite is an event; `error`: of the error level; `at`: the
+/// callsite's metadata (one per place in the code).
+fn few(event: bool, error: bool, at: usize) -> bool {
     const FIRST: u32 = 20;
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if cfg!(feature = "diagnostics")
-        || !meta.is_event()
-        || *meta.level() == tracing::Level::ERROR
+        || !event
+        || error
         || *ALL.get_or_init(|| std::env::var_os("VICTORY_LOG_ALL").is_some_and(|v| v == "1"))
     {
         return true;
@@ -218,7 +221,7 @@ fn few(meta: &tracing::Metadata<'_>) -> bool {
     static SEEN: std::sync::Mutex<Option<std::collections::HashMap<usize, (u32, u64)>>> = std::sync::Mutex::new(None);
     let now = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let (count, last) = seen.get_or_insert_with(Default::default).entry(std::ptr::from_ref(meta) as usize).or_insert((0, 0));
+    let (count, last) = seen.get_or_insert_with(Default::default).entry(at).or_insert((0, 0));
     *count = count.saturating_add(1);
     if *count <= FIRST || now.saturating_sub(*last) >= 5000 {
         *last = now;
