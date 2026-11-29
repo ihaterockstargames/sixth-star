@@ -299,7 +299,8 @@ if /i "%MODE%"=="doctor" (
 
 rem ---- another runtime, for an A/B (RUNTIME_EXE; ab.bat's vicetay) ----------------
 rem  RUNTIME_EXE names another build of the same lineage (VIctory's command
-rem  line: run EXE --console C --execute; RUNTIME_SHADERS DIR, by default
+rem  line: run EXE --console C --execute, with --package DIR for ours;
+rem  RUNTIME_SHADERS DIR, by default
 rem  shaders --if-needed DIR, "|"-separated like SIXTH_ARGS). Nothing
 rem  is built, and the same settings file, title and log place are used.
 if not defined RUNTIME_EXE goto :own_runtime
@@ -318,6 +319,15 @@ if /i "%MODE%"=="shaders" (
     call :say "starting  the title with %BIN%; the frame line (fps, ms/frame) is in the log"
     set "SIXTH_ARGS=run|%TITLE_PATH%|--console|%CONSOLE%|--execute"
 )
+rem  A runtime of ours (sixth-star.exe) takes the package as --package: its
+rem  DLLs, manifest and G: drive, where the executable lives elsewhere.
+rem  RUNTIME_PACKAGE=1 or 0 says so for another name.
+if not defined RUNTIME_PACKAGE (
+    set "RUNTIME_PACKAGE=0"
+    for %%F in ("%RUNTIME_EXE%") do if /i "%%~nxF"=="sixth-star.exe" set "RUNTIME_PACKAGE=1"
+)
+if /i not "%MODE%"=="shaders" if "%RUNTIME_PACKAGE%"=="1" set "SIXTH_ARGS=run|--package|%GAME_DIR%|%TITLE_PATH%|--console|%CONSOLE%|--execute"
+
 call :tee
 call :say "finished  exit code %RC%"
 goto :end
