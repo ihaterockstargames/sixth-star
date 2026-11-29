@@ -584,7 +584,13 @@ if ($ParseOnly.Count) {
 # ---- runs ------------------------------------------------------------------------
 $Configs = @($Configs | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 foreach ($c in $Configs) { $null = Get-Overrides $c }   # bad names fail before anything runs
-if (-not $Config) { $Config = Join-Path $repo 'run.config.bat' }
+if (-not $Config) {
+    # As run.bat finds it: SIXTH_CONFIG, else run.config.bat beside run.bat,
+    # else the one beside the repository (a local launcher's settings there).
+    $candidates = @($env:SIXTH_CONFIG, (Join-Path $repo 'run.config.bat'), (Join-Path (Split-Path -Parent $repo) 'run.config.bat')) | Where-Object { $_ }
+    $Config = @($candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1)[0]
+    if (-not $Config) { $Config = Join-Path $repo 'run.config.bat' }
+}
 if (-not (Test-Path $Config)) { throw "no settings file: $Config (run run.bat once first)" }
 $Config = (Resolve-Path $Config).Path
 $configDir = Split-Path -Parent $Config
