@@ -392,11 +392,23 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     })
 }
 
-/// Ranges of one submission closer than this are asked about together:
-/// walking the pages between them costs less than another kernel call (a
-/// call that resets written pages costs 30-70 microseconds whatever the
-/// range).
-const AHEAD_GAP: usize = (8 << 20) / PAGE;
+/// Ranges of one submission closer than this (pages) are asked about
+/// together: walking the pages between them costs less than another kernel
+/// call. Measured on a Ryzen 7 5800X (Windows 11 26100, a standalone probe):
+/// an asking that resets costs about 82 microseconds whatever its range up
+/// to 8 MiB, and about 0.65 microseconds more per MiB beyond (1 GiB: 765);
+/// one refused because it spans two allocations costs 6.5. So ranges up to
+/// 128 MiB apart are one asking (`VICTORY_AHEAD_GAP_MB`; 8 before): in a
+/// title's gameplay 318 askings a frame took 21.5 ms of the submitting
+/// thread, nearly all of it the cost per call. A run that spans allocations
+/// is refused and asked about in halves ([`ask_run`]).
+fn ahead_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        let mb = std::env::var("VICTORY_AHEAD_GAP_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(128);
+        (mb.min(1024) << 20) / PAGE
+    })
+}
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
@@ -432,7 +444,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
+            && pieces[k].0 <= last + ahead_gap()
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
             last = last.max(pieces[k].1);
