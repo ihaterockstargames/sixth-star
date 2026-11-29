@@ -315,6 +315,16 @@ struct App {
     tab: Tab,
     /// A download of NVIDIA's or AMD's files under way, and where its answer comes.
     download: Option<(Sdk, Fetched)>,
+    /// What the runtime started for is doing.
+    what: Option<Work>,
+    /// The shader cache's size in bytes, once measured.
+    cache_size: Arc<Mutex<Option<u64>>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Work {
+    Playing,
+    Preparing,
 }
 
 impl App {
@@ -329,7 +339,7 @@ impl App {
             s.suggested_once = true;
         }
         let saved = serde_json::to_string(&s).unwrap_or_default();
-        App { s, saved, hw, suggestion, log: Arc::default(), child: None, status: "Ready".into(), problem: false, stopping: false, tab: Tab::Game, download: None }
+        App { s, saved, hw, suggestion, log: Arc::default(), child: None, status: "Ready".into(), problem: false, stopping: false, tab: Tab::Game, download: None, what: None, cache_size: Arc::default() }
     }
 
     fn apply_suggestion(&mut self) {
@@ -426,6 +436,9 @@ impl App {
         let console = if self.s.series_s { "series-s" } else { "series-x" };
         let args = vec!["run".into(), "--package".into(), self.s.package_dir().display().to_string(), "--console".into(), console.into(), "--execute".into(), exe];
         self.start(args, "Playing");
+        if self.child.is_some() {
+            self.what = Some(Work::Playing);
+        }
     }
 
     fn prepare(&mut self) {
@@ -435,6 +448,9 @@ impl App {
             return;
         }
         self.start(vec!["preload".into(), package.display().to_string()], "Preparing shaders");
+        if self.child.is_some() {
+            self.what = Some(Work::Preparing);
+        }
     }
 
     fn stop(&mut self) {
@@ -493,138 +509,276 @@ impl App {
         }
     }
 
-    fn hero(&mut self, ui: &mut egui::Ui, running: bool) {
-        let rect = theme::hero(ui, 250.0);
-        let inner = rect.shrink2(egui::vec2(28.0, 20.0));
-        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
-        ui.label(RichText::new("Sixth Star").font(theme::display(44.0)).color(theme::INK));
-        let game = self.game_name().unwrap_or_else(|| "No game chosen yet".into());
-        ui.label(RichText::new(game).size(17.0).color(theme::INK.gamma_multiply(0.9)));
-        let console = if self.s.series_s { "Runs as an Xbox Series S" } else { "Runs as an Xbox Series X" };
-        ui.label(RichText::new(console).color(theme::INK.gamma_multiply(0.7)));
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            ui.horizontal(|ui| {
-                if running {
-                    ui.spinner();
+    /// What the runtime's latest lines say of the work under way: a stage,
+    /// a fraction done, and the counts as said; or the frame rate while playing.
+    fn progress(&self) -> Option<(String, Option<f32>, String)> {
+        let log = self.log.lock().unwrap();
+        for line in log.iter().rev().take(60) {
+            if self.what == Some(Work::Playing) {
+                if let Some(at) = line.find(" fps, ") {
+                    let num: String = line[..at].chars().rev().take_while(|c| c.is_ascii_digit() || *c == '.').collect::<Vec<_>>().into_iter().rev().collect();
+                    let ms = line[at + 6..].split(" ms/frame").next().unwrap_or("").trim().to_owned();
+                    if !num.is_empty() {
+                        return Some((format!("{num} fps"), None, format!("{ms} ms a frame")));
+                    }
                 }
-                let colour = if self.problem {
-                    theme::CORAL
-                } else if running {
-                    theme::GOLD
+                continue;
+            }
+            if let Some((done, all)) = counts(line) {
+                let stage = if line.contains("library") {
+                    "Storing pipelines"
+                } else if line.contains("translated") || line.contains("shader") {
+                    "Translating shaders"
                 } else {
-                    theme::INK.gamma_multiply(0.7)
+                    "Making pipelines"
                 };
-                ui.label(RichText::new(&self.status).color(colour));
+                let frac = if all > 0 { done as f32 / all as f32 } else { 0.0 };
+                return Some((stage.to_owned(), Some(frac), format!("{done} of {all}")));
+            }
+        }
+        None
+    }
+
+    fn top_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("top")
+            .frame(egui::Frame::new().fill(theme::BAR).inner_margin(egui::Margin::symmetric(20, 10)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("★").font(theme::logo(20.0)).color(theme::CORAL));
+                    ui.label(RichText::new("Sixth Star").font(theme::display(16.0)).color(theme::INK));
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("|").color(theme::LINE));
+                    ui.add_space(6.0);
+                    let game = self.game_name().unwrap_or_else(|| "No game chosen".into());
+                    ui.label(RichText::new(game).color(theme::MUTED));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::icon_button(ui, theme::icon::SETTINGS, "Performance settings").clicked() {
+                            self.tab = Tab::Performance;
+                        }
+                        if theme::icon_button(ui, theme::icon::PROMPT, "The runtime's output").clicked() {
+                            self.tab = Tab::Output;
+                        }
+                        let gpu = if self.hw.gpu.is_empty() { "No graphics card found".to_owned() } else { format!("{}, {:.0} GB", self.hw.gpu, self.hw.vram_mb as f64 / 1024.0) };
+                        ui.label(RichText::new(gpu).small().color(theme::MUTED));
+                    });
+                });
             });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if running {
-                    if theme::primary(ui, "Stop", true).clicked() {
-                        self.stop();
-                    }
-                } else if self.s.title_exe.trim().is_empty() {
-                    if theme::primary(ui, "Choose game", true).clicked() {
-                        self.pick_game();
-                    }
-                } else if theme::primary(ui, "Play", true).clicked() {
-                    self.play();
-                }
-                ui.add_space(4.0);
-                if theme::secondary(ui, "Prepare shaders", !running)
-                    .on_hover_text("Builds the game's shaders and pipelines ahead, so play does not stutter on them. Once per driver update; it resumes where it stopped.")
-                    .clicked()
-                {
-                    self.prepare();
-                }
+    }
+
+    fn status_bar(&mut self, ctx: &egui::Context, running: bool) {
+        egui::TopBottomPanel::bottom("status")
+            .frame(egui::Frame::new().fill(theme::BAR).inner_margin(egui::Margin::symmetric(20, 8)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let colour = if self.problem {
+                        theme::CORAL
+                    } else if running {
+                        theme::GOLD
+                    } else {
+                        theme::GREEN
+                    };
+                    let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 4.5, colour);
+                    ui.label(RichText::new(&self.status).color(if self.problem { theme::CORAL } else { theme::INK }));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let profile = if self.s.series_s { "Xbox Series S profile" } else { "Xbox Series X profile" };
+                        ui.label(RichText::new(profile).small().color(theme::MUTED));
+                        ui.label(RichText::new("|").color(theme::LINE));
+                        let size = match *self.cache_size.lock().unwrap() {
+                            Some(bytes) => format!("{:.1} GB shader cache", bytes as f64 / 1e9),
+                            None => "shader cache".to_owned(),
+                        };
+                        ui.label(RichText::new(size).small().color(theme::MUTED));
+                        ui.label(RichText::new(theme::icon::STACK).font(theme::icons(13.0)).color(theme::MUTED));
+                    });
+                });
             });
+    }
+
+    fn hero(&mut self, ui: &mut egui::Ui, running: bool) {
+        let rect = theme::hero(ui, 318.0);
+        let inner = rect.shrink2(egui::vec2(34.0, 26.0));
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
+        theme::wordmark(&mut ui, 64.0);
+        ui.add_space(2.0);
+        theme::tagline(&mut ui, "COMPATIBILITY LAYER  /  XBOX SERIES ON PC");
+        ui.add_space(10.0);
+        let console = if self.s.series_s { "Runs as an Xbox Series S build" } else { "Runs as an Xbox Series X build" };
+        theme::chip(&mut ui, theme::icon::PAD, console);
+        ui.add_space(18.0);
+        ui.horizontal(|ui| {
+            if running {
+                if theme::primary(ui, theme::icon::STOP, "Stop", true).clicked() {
+                    self.stop();
+                }
+            } else if self.s.title_exe.trim().is_empty() {
+                if theme::primary(ui, theme::icon::FOLDER, "Choose game", true).clicked() {
+                    self.pick_game();
+                }
+            } else if theme::primary(ui, theme::icon::PLAY, "Launch", true).clicked() {
+                self.play();
+            }
+            ui.add_space(8.0);
+            if theme::secondary(ui, theme::icon::STACK, "Prepare shaders", !running)
+                .on_hover_text("Builds the game's shaders and pipelines ahead, so play does not stutter on them. Once per driver or runtime update; it resumes where it stopped.")
+                .clicked()
+            {
+                self.prepare();
+            }
         });
+        ui.add_space(14.0);
+        // The work under way: its own row under the buttons.
+        if running {
+            let (stage, frac, said) = self.progress().unwrap_or_else(|| (self.status.clone(), None, "starting".to_owned()));
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(26.0).color(theme::CORAL));
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&stage).font(theme::display(17.0)).color(theme::INK));
+                    ui.label(RichText::new(&said).small().color(theme::MUTED));
+                });
+                if let Some(frac) = frac {
+                    ui.add_space(14.0);
+                    let width = (ui.available_width() - 80.0).clamp(120.0, 420.0);
+                    theme::progress_bar(ui, frac, width);
+                    ui.label(RichText::new(format!("{:.0}%", frac * 100.0)).font(theme::display(20.0)).color(theme::CORAL));
+                }
+            });
+        }
     }
 
     fn game_tab(&mut self, ui: &mut egui::Ui) {
-        theme::row(ui, "Game file", "The game's executable.", |ui| {
-            path_control(ui, &mut self.s.title_exe, Pick::File("Game", &["exe"]), "Not chosen", false);
-        });
-        theme::row(ui, "Game data folder", "Where the game's DLLs and data are, if not beside the game file.", |ui| {
-            path_control(ui, &mut self.s.package, Pick::Folder, "Same as the game file", true);
-        });
-        theme::row(ui, "Console", "The console the game sees. Series S asks for less video memory and suits cards with 10 GB or less.", |ui| {
-            theme::segmented(ui, &mut self.s.series_s, &[(true, "Series S", true), (false, "Series X", true)]);
+        ui.add_space(12.0);
+        let running = self.child.is_some();
+        let progress = if running && self.what == Some(Work::Preparing) { self.progress() } else { None };
+        let cache = *self.cache_size.lock().unwrap();
+        let name = self.game_name().unwrap_or_else(|| "Not chosen".into());
+        let runtime = self.s.runtime();
+        let rt = if runtime.is_file() { runtime.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() } else { "Not found".into() };
+        let gpu = if self.hw.gpu.is_empty() { "Unknown".to_owned() } else { self.hw.gpu.clone() };
+        let s = &mut self.s;
+        ui.columns(2, |cols| {
+            let (left, right) = cols.split_at_mut(1);
+            let ui = &mut left[0];
+            theme::card(ui, theme::icon::FOLDER, "Game file", "The game's executable.", |ui| {
+                path_control(ui, &mut s.title_exe, Pick::File("Game", &["exe"]), "Not chosen", false);
+            });
+            theme::card(ui, theme::icon::STACK, "Game data folder", "Where the game's DLLs and data are, if not beside the game file.", |ui| {
+                path_control(ui, &mut s.package, Pick::Folder, "Same as the game file", true);
+            });
+            theme::card(ui, theme::icon::PAD, "Console", "The console the game sees. Series S asks for less video memory and suits cards with 10 GB or less.", |ui| {
+                theme::segmented(ui, &mut s.series_s, &[(true, "Series S", true), (false, "Series X", true)]);
+            });
+            let ui = &mut right[0];
+            theme::card(ui, theme::icon::STACK, "Shader cache", "Shaders and pipelines made ahead, for a faster start and fewer stutters.", |ui| match progress {
+                Some((stage, frac, said)) => {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(20.0).color(theme::CORAL));
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(stage).color(theme::INK));
+                            ui.label(RichText::new(said).small().color(theme::MUTED));
+                        });
+                    });
+                    if let Some(frac) = frac {
+                        ui.add_space(6.0);
+                        let w = ui.available_width();
+                        theme::progress_bar(ui, frac, w);
+                    }
+                }
+                None => {
+                    let size = match cache {
+                        Some(bytes) => format!("{:.1} GB prepared", bytes as f64 / 1e9),
+                        None => "Size not known yet".to_owned(),
+                    };
+                    ui.label(RichText::new(size).color(theme::INK));
+                    theme::note(ui, "Prepare again after a graphics driver or runtime update.");
+                }
+            });
+            theme::card(ui, theme::icon::INFO, "Build and runtime", "", |ui| {
+                theme::fact(ui, "Game", &name);
+                theme::fact(ui, "Profile", if s.series_s { "Xbox Series S" } else { "Xbox Series X" });
+                theme::fact(ui, "Runtime", &rt);
+                theme::fact(ui, "Graphics", &gpu);
+                theme::fact(ui, "Platform", "Direct3D 12, Windows 10/11 64-bit");
+            });
         });
     }
 
     fn graphics_tab(&mut self, ui: &mut egui::Ui) {
-        theme::row(ui, "Frame rate cap", "Limits how often a frame is shown. None lets the game run as fast as it can.", |ui| {
-            theme::segmented(ui, &mut self.s.fps_cap, &[(0, "None", true), (30, "30", true), (40, "40", true), (60, "60", true)]);
-        });
+        ui.add_space(12.0);
         let rtx = self.hw.rtx;
-        let dlss_text = if rtx {
-            "Renders fewer pixels and has the card fill in the rest. Helps when the graphics card is the limit."
-        } else {
-            "Needs an NVIDIA RTX graphics card."
-        };
-        theme::row(ui, "DLSS upscaling", dlss_text, |ui| {
-            ui.add_enabled_ui(rtx, |ui| theme::toggle(ui, &mut self.s.dlss));
-            if self.s.dlss {
-                egui::ComboBox::from_id_salt("dlss_mode").selected_text(&self.s.dlss_mode).show_ui(ui, |ui| {
-                    for mode in ["dlaa", "quality", "balanced", "performance", "ultraperformance"] {
-                        ui.selectable_value(&mut self.s.dlss_mode, mode.to_owned(), mode);
+        let rtx40 = self.hw.rtx40_or_later;
+        let busy = self.download.is_some();
+        let mut fetch = None;
+        let s = &mut self.s;
+        theme::card(ui, theme::icon::DISPLAY, "Picture", "Frame rate, upscaling and frame generation.", |ui| {
+            theme::row(ui, "Frame rate cap", "Limits how often a frame is shown. None lets the game run as fast as it can.", |ui| {
+                theme::segmented(ui, &mut s.fps_cap, &[(0, "None", true), (30, "30", true), (40, "40", true), (60, "60", true)]);
+            });
+            let dlss_text = if rtx {
+                "Renders fewer pixels and has the card fill in the rest. Helps when the graphics card is the limit."
+            } else {
+                "Needs an NVIDIA RTX graphics card."
+            };
+            theme::row(ui, "DLSS upscaling", dlss_text, |ui| {
+                ui.add_enabled_ui(rtx, |ui| theme::toggle(ui, &mut s.dlss));
+                if s.dlss {
+                    egui::ComboBox::from_id_salt("dlss_mode").selected_text(s.dlss_mode.clone()).show_ui(ui, |ui| {
+                        for mode in ["dlaa", "quality", "balanced", "performance", "ultraperformance"] {
+                            ui.selectable_value(&mut s.dlss_mode, mode.to_owned(), mode);
+                        }
+                    });
+                }
+            });
+            theme::row(
+                ui,
+                "Frame generation",
+                "Shows a generated frame between rendered ones: 20 rendered can show as 40, while the game still reacts at 20. Not yet tested with this runtime.",
+                |ui| {
+                    theme::segmented(ui, &mut s.framegen, &[(FrameGen::Off, "Off", true), (FrameGen::Dlss, "DLSS", rtx40), (FrameGen::Fsr, "FSR 3", true)]);
+                    if s.framegen == FrameGen::Dlss {
+                        ui.add(egui::DragValue::new(&mut s.framegen_x).range(2..=6).suffix("×"));
                     }
-                });
+                },
+            );
+            if s.framegen == FrameGen::Fsr && s.series_s && !s.dlss {
+                ui.add_space(6.0);
+                theme::note(ui, "On Series S, FSR 3 frame generation runs only with DLSS upscaling on as well: the game's own upscaling is made for Series S sizes only.");
             }
         });
-        let rtx40 = self.hw.rtx40_or_later;
-        theme::row(
-            ui,
-            "Frame generation",
-            "Shows a generated frame between rendered ones: 20 rendered can show as 40, while the game still reacts at 20. Not yet tested with this runtime.",
-            |ui| {
-                theme::segmented(ui, &mut self.s.framegen, &[(FrameGen::Off, "Off", true), (FrameGen::Dlss, "DLSS", rtx40), (FrameGen::Fsr, "FSR 3", true)]);
-                if self.s.framegen == FrameGen::Dlss {
-                    ui.add(egui::DragValue::new(&mut self.s.framegen_x).range(2..=6).suffix("×"));
+        if s.dlss || s.framegen == FrameGen::Dlss || s.framegen == FrameGen::Fsr {
+            theme::card(ui, theme::icon::DOWNLOAD, "Vendor files", "NVIDIA's and AMD's own files. Download fetches the vendor's release from its GitHub page and keeps it only with the vendor's signature.", |ui| {
+                if s.dlss || s.framegen == FrameGen::Dlss {
+                    theme::row(ui, "Streamline folder", "NVIDIA Streamline: sl.interposer.dll and the rest.", |ui| {
+                        if theme::small(ui, if busy { "Downloading…" } else { "Download" }).clicked() && !busy {
+                            fetch = Some(Sdk::Streamline);
+                        }
+                        path_control(ui, &mut s.streamline_dir, Pick::Folder, "Not chosen", true);
+                    });
                 }
-            },
-        );
-        if self.s.framegen == FrameGen::Fsr && self.s.series_s && !self.s.dlss {
-            ui.add_space(6.0);
-            theme::note(ui, "On Series S, FSR 3 frame generation runs only with DLSS upscaling on as well: the game's own upscaling is made for Series S sizes only.");
-        }
-        let busy = self.download.is_some();
-        if self.s.dlss || self.s.framegen == FrameGen::Dlss {
-            theme::row(ui, "Streamline folder", "NVIDIA's Streamline files (sl.interposer.dll and the rest). Download fetches NVIDIA's release from its GitHub page and checks NVIDIA's signature.", |ui| {
-                if theme::small(ui, if busy { "Downloading…" } else { "Download" }).clicked() && !busy {
-                    self.start_download(Sdk::Streamline);
+                if s.framegen == FrameGen::Fsr {
+                    theme::row(ui, "FidelityFX folder", "AMD FidelityFX: the signed frame generation DLLs.", |ui| {
+                        if theme::small(ui, if busy { "Downloading…" } else { "Download" }).clicked() && !busy {
+                            fetch = Some(Sdk::FidelityFx);
+                        }
+                        path_control(ui, &mut s.fidelityfx_dir, Pick::Folder, "Not chosen", true);
+                    });
                 }
-                path_control(ui, &mut self.s.streamline_dir, Pick::Folder, "Not chosen", true);
             });
         }
-        if self.s.framegen == FrameGen::Fsr {
-            theme::row(ui, "FidelityFX folder", "AMD's FidelityFX DLLs. Download fetches AMD's signed files from its FidelityFX SDK on GitHub and checks AMD's signature.", |ui| {
-                if theme::small(ui, if busy { "Downloading…" } else { "Download" }).clicked() && !busy {
-                    self.start_download(Sdk::FidelityFx);
-                }
-                path_control(ui, &mut self.s.fidelityfx_dir, Pick::Folder, "Not chosen", true);
-            });
+        if let Some(sdk) = fetch {
+            self.start_download(sdk);
         }
     }
 
     fn performance_tab(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(16.0);
+        ui.add_space(12.0);
         let mut recommend = false;
-        egui::Frame::new().fill(theme::WELL).corner_radius(egui::CornerRadius::same(8)).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let gpu = if self.hw.gpu.is_empty() { "No graphics card found" } else { &self.hw.gpu };
-            ui.label(RichText::new(gpu).font(theme::display(20.0)).color(theme::INK));
-            ui.label(
-                RichText::new(format!(
-                    "{:.0} GB video memory, {} GB memory, {} threads",
-                    self.hw.vram_mb as f64 / 1024.0,
-                    self.hw.ram_mb.div_ceil(1024),
-                    self.hw.threads
-                ))
-                .color(theme::MUTED),
-            );
-            ui.add_space(6.0);
-            for n in &self.suggestion.notes {
+        let gpu = if self.hw.gpu.is_empty() { "No graphics card found".to_owned() } else { self.hw.gpu.clone() };
+        let line = format!("{:.0} GB video memory, {} GB memory, {} threads", self.hw.vram_mb as f64 / 1024.0, self.hw.ram_mb.div_ceil(1024), self.hw.threads);
+        let notes = self.suggestion.notes.clone();
+        theme::card(ui, theme::icon::CHIP, &gpu, &line, |ui| {
+            for n in &notes {
                 theme::note(ui, n.as_str());
             }
             ui.add_space(6.0);
@@ -633,84 +787,124 @@ impl App {
         if recommend {
             self.apply_suggestion();
         }
-        theme::heading(ui, "Processor");
-        theme::row(ui, "Translate on several threads", "Splits the game's command lists across processor cores.", |ui| {
-            theme::toggle(ui, &mut self.s.thin);
+        let s = &mut self.s;
+        theme::card(ui, theme::icon::GAUGE, "Processor", "Work spread over the CPU's cores.", |ui| {
+            theme::row(ui, "Translate on several threads", "Splits the game's command lists across processor cores.", |ui| {
+                theme::toggle(ui, &mut s.thin);
+            });
+            theme::row(ui, "Parallel memory copies", "Copies large blocks of game memory on several cores.", |ui| {
+                theme::toggle(ui, &mut s.copy_runs);
+            });
+            theme::row(ui, "Release graphics objects in the background", "Frees finished resources on a thread of its own.", |ui| {
+                theme::toggle(ui, &mut s.bury_thread);
+            });
+            theme::row(ui, "Pipeline compiles at once", "Fewer with 32 GB of memory or less. Held back on its own when memory runs low.", |ui| {
+                ui.add(egui::DragValue::new(&mut s.pipeline_workers).range(1..=16));
+            });
         });
-        theme::row(ui, "Parallel memory copies", "Copies large blocks of game memory on several cores.", |ui| {
-            theme::toggle(ui, &mut self.s.copy_runs);
+        theme::card(ui, theme::icon::STACK, "Memory", "What stays where, and when it is waited for.", |ui| {
+            theme::row(ui, "Keep buffers on the graphics card from", "Smaller buffers stay in system memory.", |ui| {
+                ui.add(egui::DragValue::new(&mut s.card_buffers_min_kb).range(4..=65536).suffix(" KiB"));
+            });
+            theme::row(ui, "Reusable upload memory", "Upload buffers kept for reuse instead of freed.", |ui| {
+                ui.add(egui::DragValue::new(&mut s.upload_pool_mb).range(0..=4096).suffix(" MiB"));
+            });
+            theme::row(ui, "Write-tracking window", "Changed-memory checks this close together are made as one.", |ui| {
+                ui.add(egui::DragValue::new(&mut s.ask_gap_mb).range(1..=1024).suffix(" MiB"));
+            });
+            theme::row(
+                ui,
+                "Wait for new buffers to be on the card",
+                "Off: only new textures are waited for. On a full card a wait can take most of a second, a drop in frame rate.",
+                |ui| {
+                    theme::toggle(ui, &mut s.wait_buffers);
+                },
+            );
         });
-        theme::row(ui, "Release graphics objects in the background", "Frees finished resources on a thread of its own.", |ui| {
-            theme::toggle(ui, &mut self.s.bury_thread);
-        });
-        theme::row(ui, "Pipeline compiles at once", "Fewer with 32 GB of memory or less. Held back on its own when memory runs low.", |ui| {
-            ui.add(egui::DragValue::new(&mut self.s.pipeline_workers).range(1..=16));
-        });
-        theme::heading(ui, "Memory");
-        theme::row(ui, "Keep buffers on the graphics card from", "Smaller buffers stay in system memory.", |ui| {
-            ui.add(egui::DragValue::new(&mut self.s.card_buffers_min_kb).range(4..=65536).suffix(" KiB"));
-        });
-        theme::row(ui, "Reusable upload memory", "Upload buffers kept for reuse instead of freed.", |ui| {
-            ui.add(egui::DragValue::new(&mut self.s.upload_pool_mb).range(0..=4096).suffix(" MiB"));
-        });
-        theme::row(ui, "Write-tracking window", "Changed-memory checks this close together are made as one.", |ui| {
-            ui.add(egui::DragValue::new(&mut self.s.ask_gap_mb).range(1..=1024).suffix(" MiB"));
-        });
-        theme::row(
-            ui,
-            "Wait for new buffers to be on the card",
-            "Off: only new textures are waited for. On a full card a wait can take most of a second, a drop in frame rate.",
-            |ui| {
-                theme::toggle(ui, &mut self.s.wait_buffers);
-            },
-        );
-        theme::heading(ui, "Logging");
-        theme::row(ui, "Full logging", "Writes every line. Slower; use it for bug reports.", |ui| {
-            theme::toggle(ui, &mut self.s.log_all);
+        theme::card(ui, theme::icon::PROMPT, "Logging", "", |ui| {
+            theme::row(ui, "Full logging", "Writes every line. Slower; use it for bug reports.", |ui| {
+                theme::toggle(ui, &mut s.log_all);
+            });
         });
     }
 
     fn folders_tab(&mut self, ui: &mut egui::Ui) {
-        theme::row(ui, "Runtime", "The Sixth Star runtime.", |ui| {
-            path_control(ui, &mut self.s.runtime_exe, Pick::File("Runtime", &["exe"]), "Found on its own", true);
-        });
-        theme::row(ui, "Shader cache", "Shaders and pipelines prepared ahead. A fast drive helps.", |ui| {
-            path_control(ui, &mut self.s.cache_dir, Pick::Folder, "Not chosen", false);
-        });
-        theme::row(ui, "Saves and data", "Where the game's saves and data are kept.", |ui| {
-            path_control(ui, &mut self.s.data_dir, Pick::Folder, "Not chosen", false);
-        });
-        theme::row(ui, "Extra settings", "A text file of KEY=VALUE lines, read last: settings of your own, such as a game's shader lists.", |ui| {
-            path_control(ui, &mut self.s.extra_settings, Pick::File("Settings", &["txt", "bat", "cmd", "env"]), "None", true);
+        ui.add_space(12.0);
+        let s = &mut self.s;
+        theme::card(ui, theme::icon::FOLDER, "Folders", "Where the runtime, the shader cache and the game's saves are.", |ui| {
+            theme::row(ui, "Runtime", "The Sixth Star runtime.", |ui| {
+                path_control(ui, &mut s.runtime_exe, Pick::File("Runtime", &["exe"]), "Found on its own", true);
+            });
+            theme::row(ui, "Shader cache", "Shaders and pipelines prepared ahead. A fast drive helps.", |ui| {
+                path_control(ui, &mut s.cache_dir, Pick::Folder, "Not chosen", false);
+            });
+            theme::row(ui, "Saves and data", "Where the game's saves and data are kept.", |ui| {
+                path_control(ui, &mut s.data_dir, Pick::Folder, "Not chosen", false);
+            });
+            theme::row(ui, "Extra settings", "A text file of KEY=VALUE lines, read last: settings of your own, such as a game's shader lists.", |ui| {
+                path_control(ui, &mut s.extra_settings, Pick::File("Settings", &["txt", "bat", "cmd", "env"]), "None", true);
+            });
         });
     }
 
     fn output_tab(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(14.0);
-        let log = self.log.lock().unwrap();
-        ui.horizontal(|ui| {
-            theme::note(ui, "The runtime's last 400 lines. The full log is in the shader cache's logs folder.");
-            if theme::small(ui, "Open logs folder").clicked() {
-                let logs = PathBuf::from(&self.s.cache_dir).join("logs");
-                let _ = std::fs::create_dir_all(&logs);
-                let _ = Command::new("explorer").arg(&logs).spawn();
-            }
-            if !log.is_empty() && theme::small(ui, "Copy").clicked() {
-                ui.ctx().copy_text(log.iter().cloned().collect::<Vec<_>>().join("\n"));
-            }
-        });
-        ui.add_space(8.0);
-        egui::Frame::new().fill(theme::WELL).corner_radius(egui::CornerRadius::same(8)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
-            egui::ScrollArea::vertical().id_salt("log").max_height(380.0).auto_shrink([false, true]).stick_to_bottom(true).show(ui, |ui| {
-                if log.is_empty() {
-                    theme::note(ui, "Nothing yet. The runtime's output shows here once you press Play or Prepare shaders.");
+        ui.add_space(12.0);
+        let cache = self.s.cache_dir.clone();
+        let log = self.log.clone();
+        theme::card(ui, theme::icon::PROMPT, "Output", "The runtime's last 400 lines. The full log is in the shader cache's logs folder.", |ui| {
+            let log = log.lock().unwrap();
+            ui.horizontal(|ui| {
+                if theme::small(ui, "Open logs folder").clicked() {
+                    let logs = PathBuf::from(&cache).join("logs");
+                    let _ = std::fs::create_dir_all(&logs);
+                    let _ = Command::new("explorer").arg(&logs).spawn();
                 }
-                for line in log.iter() {
-                    ui.label(RichText::new(line).monospace().color(theme::MUTED));
+                if !log.is_empty() && theme::small(ui, "Copy").clicked() {
+                    ui.ctx().copy_text(log.iter().cloned().collect::<Vec<_>>().join("\n"));
                 }
+            });
+            ui.add_space(8.0);
+            egui::Frame::new().fill(theme::WELL).corner_radius(egui::CornerRadius::same(8)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("log").max_height(380.0).auto_shrink([false, true]).stick_to_bottom(true).show(ui, |ui| {
+                    if log.is_empty() {
+                        theme::note(ui, "Nothing yet. The runtime's output shows here once you press Launch or Prepare shaders.");
+                    }
+                    for line in log.iter() {
+                        ui.label(RichText::new(line).monospace().color(theme::MUTED));
+                    }
+                });
             });
         });
     }
+
+    /// The shader cache's size, measured on a thread of its own.
+    fn measure_cache(&self) {
+        let dir = PathBuf::from(&self.s.cache_dir);
+        let slot = self.cache_size.clone();
+        std::thread::spawn(move || {
+            fn size(p: &Path) -> u64 {
+                std::fs::read_dir(p).map_or(0, |entries| {
+                    entries
+                        .flatten()
+                        .map(|e| match e.file_type() {
+                            Ok(t) if t.is_dir() => size(&e.path()),
+                            Ok(_) => e.metadata().map_or(0, |m| m.len()),
+                            Err(_) => 0,
+                        })
+                        .sum()
+                })
+            }
+            *slot.lock().unwrap() = Some(size(&dir));
+        });
+    }
+}
+
+/// "N of M" in a line: the first such pair of numbers.
+fn counts(line: &str) -> Option<(u64, u64)> {
+    let at = line.find(" of ")?;
+    let before: String = line[..at].chars().rev().take_while(char::is_ascii_digit).collect::<Vec<_>>().into_iter().rev().collect();
+    let after: String = line[at + 4..].chars().take_while(char::is_ascii_digit).collect();
+    Some((before.parse().ok()?, after.parse().ok()?))
 }
 
 #[derive(Clone, Copy)]
@@ -723,8 +917,10 @@ enum Pick<'a> {
 /// to go back to the default where there is one.
 fn path_control(ui: &mut egui::Ui, value: &mut String, pick: Pick, empty: &str, clearable: bool) {
     let set = !value.trim().is_empty();
-    // Right to left: the buttons at the row's end, the path filling what is left.
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    // Right to left: the buttons at the row's end, the path filling what is left;
+    // one row high, whatever the room around it.
+    let room = egui::Vec2::new(ui.available_width(), 32.0);
+    ui.allocate_ui_with_layout(room, egui::Layout::right_to_left(egui::Align::Center), |ui| {
         if clearable && set && theme::small(ui, "Reset").clicked() {
             value.clear();
         }
@@ -752,7 +948,12 @@ fn path_control(ui: &mut egui::Ui, value: &mut String, pick: Pick, empty: &str, 
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let was = self.child.is_some();
         let running = self.running();
+        if was && !running {
+            self.what = None;
+            self.measure_cache();
+        }
         if running {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
@@ -761,16 +962,19 @@ impl eframe::App for App {
         if self.download.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::DUSK)).show(ctx, |ui| {
-            self.hero(ui, running);
-            egui::Frame::new().inner_margin(egui::Margin::symmetric(28, 0)).show(ui, |ui| {
-                ui.add_space(14.0);
-                theme::tabs(
-                    ui,
-                    &mut self.tab,
-                    &[(Tab::Game, "Game"), (Tab::Graphics, "Graphics"), (Tab::Performance, "Performance"), (Tab::Folders, "Folders"), (Tab::Output, "Output")],
-                );
-                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        self.top_bar(ctx);
+        self.status_bar(ctx, running);
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::GROUND)).show(ctx, |ui| {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                self.hero(ui, running);
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(28, 0)).show(ui, |ui| {
+                    ui.add_space(6.0);
+                    use theme::icon::{DISPLAY, FOLDER, GAUGE, PAD, PROMPT};
+                    theme::tabs(
+                        ui,
+                        &mut self.tab,
+                        &[(Tab::Game, PAD, "Game"), (Tab::Graphics, DISPLAY, "Graphics"), (Tab::Performance, GAUGE, "Performance"), (Tab::Folders, FOLDER, "Folders"), (Tab::Output, PROMPT, "Output")],
+                    );
                     match self.tab {
                         Tab::Game => self.game_tab(ui),
                         Tab::Graphics => self.graphics_tab(ui),
@@ -778,7 +982,7 @@ impl eframe::App for App {
                         Tab::Folders => self.folders_tab(ui),
                         Tab::Output => self.output_tab(ui),
                     }
-                    ui.add_space(24.0);
+                    ui.add_space(20.0);
                 });
             });
         });
@@ -805,7 +1009,7 @@ fn main() -> eframe::Result {
         std::process::exit(code);
     }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("Sixth Star").with_inner_size([960.0, 780.0]).with_min_inner_size([820.0, 640.0]),
+        viewport: egui::ViewportBuilder::default().with_title("Sixth Star").with_inner_size([1180.0, 900.0]).with_min_inner_size([960.0, 700.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -813,7 +1017,9 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             theme::apply(&cc.egui_ctx);
-            Ok(Box::new(App::new()))
+            let app = App::new();
+            app.measure_cache();
+            Ok(Box::new(app))
         }),
     )
 }
