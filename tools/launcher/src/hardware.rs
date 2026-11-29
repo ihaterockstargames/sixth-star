@@ -74,32 +74,28 @@ pub struct Suggestion {
 
 pub fn suggest(hw: &Hardware) -> Suggestion {
     let mut notes = Vec::new();
+    let gb = (hw.vram_mb as f64 / 1024.0).round();
     let series_s = hw.vram_mb <= 10 * 1024;
     notes.push(if series_s {
-        format!("{} MB of video memory: the Series S profile (1280x720 inside) fits; Series X fills the card.", hw.vram_mb)
+        format!("Series S suits {gb:.0} GB of video memory. Series X would fill the card.")
     } else {
-        format!("{} MB of video memory: the Series X profile fits.", hw.vram_mb)
+        format!("{gb:.0} GB of video memory: Series X fits.")
     });
     // Pipeline compiles hold the driver's compiler memory; with 32 GB or less a
     // dozen at once ran the system's commit out while a first scene loaded.
     let pipeline_workers = if hw.ram_mb <= 33 * 1024 {
-        notes.push(format!("{} GB of RAM: fewer pipeline compiles at once, so loading does not run memory out.", hw.ram_mb.div_ceil(1024)));
+        notes.push(format!("{} GB of memory: fewer shader compiles at once, so loading does not run out.", hw.ram_mb.div_ceil(1024)));
         (hw.threads as u32 / 2).clamp(2, 6)
     } else {
         (hw.threads as u32 * 2 / 3).clamp(2, 12)
     };
-    if hw.rtx40_or_later {
-        notes.push("RTX 40 or later: DLSS frame generation is available.".into());
-    } else if hw.nvidia {
-        notes.push("NVIDIA without DLSS frame generation (it is RTX 40 and later): AMD FSR 3 frame generation (2x) is the option.".into());
+    notes.push(if hw.rtx40_or_later {
+        "DLSS frame generation is available on this card.".into()
+    } else if hw.rtx {
+        "DLSS upscaling works here. DLSS frame generation needs an RTX 40 card; FSR 3 frame generation works here.".into()
     } else {
-        notes.push("Not NVIDIA: no DLSS; AMD FSR 3 frame generation (2x) is the option.".into());
-    }
-    notes.push(
-        "Frame generation shows more frames than are rendered: the title still reacts at the rendered rate, with a little more delay. \
-         Where the CPU is the limit (the card waits for it), DLSS upscaling gains little: it saves the card's work."
-            .into(),
-    );
+        "No DLSS on this card. FSR 3 frame generation works here.".into()
+    });
     Suggestion { series_s, pipeline_workers, card_buffers_min_kb: 64, notes }
 }
 
