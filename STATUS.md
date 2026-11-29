@@ -1,6 +1,6 @@
 # Sixth Star — test status
 
-Last updated: 2026-11-29 (the experimental runtime measured on the test title: 16.9 FPS gameplay; see History)
+Last updated: 2026-11-29 (the experimental runtime measured on the test title: 19.6 FPS gameplay; see History and docs/findings-rtx3070.md)
 Build measured: `b5efb43`. Defaults changed since: `e847242` (texture fallback off again) and `ae1ceaf` (wide fills on), see Settings; neither is measured on the title yet
 Binary: sixth-star.exe
 
@@ -533,6 +533,7 @@ Task Manager figures were not taken for this run.
 | 2026-11-26 | `3bc7b56` | intro cutscene 21.5–23.0 FPS, then the picture froze | measured by the maintainer from the runner's frame line on 2026-11-26: ~27 ms CPU preparing, ~11 ms GPU, GPU ~25% busy (CPU-bound); flickering, missing character textures and a slow start-up observed by the maintainer |
 | 2026-11-29 | `exp/vnv-runtime` (`1c072d4`) | **gameplay 16.90 FPS (59.0 ms/frame)**, median of 29 frame lines with at least 200 draws (4,592 draws/frame) from 120 s; a 5-minute session stopped by the script, no crash; CPU preparing 41.1 ms (copies 21.4), copying back 15.6 ms (21.6 MB), GPU fence wait 1.5 ms, 316 draws/frame not run, worst frame line 5,052.6 ms; picture lit and textured in the opening part, frame drops while moving | measured by the maintainer with `ab.bat` (Series S, no frame generation); RTX 3070 8 GB, Ryzen 7 5800X, 32 GB |
 | 2026-11-29 | `main` (`5d2c38f`) | gameplay 1.80 FPS (541.5 ms/frame), 4,157 draws/frame, 458 draws/frame not run (most: the ray-tracing builder off); a 4-minute session, no crash; washed-out then dark, banded picture; system commit 48.9 of 51.0 GiB | measured by the maintainer with `ab.bat`, same machine and day |
+| 2026-11-29 | `exp/vnv-runtime` (`06a0dc6`) | **gameplay 19.60 FPS (50.9 ms/frame)**, median of 33 frame lines with at least 200 draws (3,787 draws/frame) from 120 s; a 5-minute session stopped by the script, no crash; CPU preparing 36.5 ms (copies 17.7, 59.2 MB), copying back 15.3 ms (21.6 MB), GPU fence wait 0.7 ms, worst frame line 157.5 ms (pipelines mostly made by the run before) | measured by the maintainer with `ab.bat` (Series S, no frame generation); RTX 3070 8 GB, Ryzen 7 5800X, 32 GB |
 
 ## Notes
 

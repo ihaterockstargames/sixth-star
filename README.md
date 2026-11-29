@@ -64,16 +64,18 @@ Two runtimes, measured on the same machine on 2026-11-29 with `ab.bat` (rendered
 | | Experimental runtime ([`exp/vnv-runtime`](https://github.com/ihaterockstargames/sixth-star/tree/exp/vnv-runtime)) | Main runtime (`main`) |
 |---|---|---|
 | Stage | **In the world**, the player in control; **not playable yet** (below 20 FPS) | In the world; not playable |
-| Gameplay frame rate | **16.9 FPS** (59.0 ms/frame), 4,592 draws/frame | 1.8 FPS (541.5 ms/frame), 4,157 draws/frame |
+| Gameplay frame rate | **19.6 FPS** (50.9 ms/frame), 3,787 draws/frame; 16.9 FPS (59.0 ms) earlier that day | 1.8 FPS (541.5 ms/frame), 4,157 draws/frame |
 | Picture | lit scenes, faces and textures right in the opening part; frame drops when the camera moves | washed-out or dark, banded lighting |
-| Stability | a 5-minute session ended by the script, no crash; an earlier run crashed after 93 s while loading (system commit nearly exhausted; fixed in `exp/vnv-runtime` by holding pipeline compiles back when commit runs short) | a 4-minute session, no crash |
-| What limits it | the CPU: preparing the console's command lists 41.1 ms/frame (21.4 ms of it copies), copying GPU writes back 15.6 ms; the GPU waits only 1.5 ms. Worst frame 5.05 s while new pipelines and textures are made | CPU preparation, GPU and copy-back one after the other; texture memory past the 8 GB card's budget |
+| Stability | two 5-minute sessions ended by the script, no crash; an earlier run crashed after 93 s while loading (system commit nearly exhausted; fixed in `exp/vnv-runtime` by holding pipeline compiles back when commit runs short) | a 4-minute session, no crash |
+| What limits it | the CPU: preparing the console's command lists 36.5 ms/frame (17.7 ms of it copies), copying GPU writes back 15.3 ms; the GPU waits only 0.7 ms. Worst frame 157.5 ms (5.05 s on the first start, while pipelines are made) | CPU preparation, GPU and copy-back one after the other; texture memory past the 8 GB card's budget |
 
 | | |
 |---|---|
 | Test machine | NVIDIA GeForce RTX 3070 8 GB (driver 610.88, Resizable BAR on), AMD Ryzen 7 5800X, 32 GB RAM, Windows 11 Pro 26100, 1920x1080 output, Series S profile |
 | The experimental runtime | the VIctory-NVIDIA / foxhound runtime (GPL-3.0; credits in its `docs/credits-runtime.md`) with every title-specific part taken out and Sixth Star's own work on top: write-watched big allocations, copy sources read from host copies, targeted fence waits, a complete shader-cache key, a package layout (`run --package`) and the commit guard. Title-specific shader lists, where needed, stay in the user's local settings |
 | Earlier results | main runtime: 4.59 FPS on 2026-11-26 and ~0.7 FPS on 2026-11-27 (see STATUS.md) |
+
+What was found on this machine, and what is left before 30 FPS: [docs/findings-rtx3070.md](docs/findings-rtx3070.md).
 
 Every figure above was measured on this one machine. Nothing here was measured by anyone else. Full report, settings and history: [STATUS.md](STATUS.md).
 
