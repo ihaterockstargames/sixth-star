@@ -367,6 +367,16 @@ enum Command {
         /// The console model the title sees (device type, memory).
         #[arg(long, value_enum, default_value_t = Console::SeriesX)]
         console: Console,
+        /// The package root (the console's `G:`, where the manifest, the
+        /// title's DLLs and its data are). Default: the executable's folder.
+        #[arg(long)]
+        package: Option<PathBuf>,
+        /// The title's working directory. Default: as before, unchanged.
+        #[arg(long)]
+        working_dir: Option<PathBuf>,
+        /// A manifest to use instead of the package's MicrosoftGame.config.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -439,7 +449,7 @@ fn main() -> Result<()> {
             }
             victory_core::logging::init("info");
             let console = if ready.series_s { Console::SeriesS } else { Console::SeriesX };
-            run::run(&ready.exe, Unimplemented::Trap, false, true, console)
+            run::run(&ready.exe, &run::Places::default(), Unimplemented::Trap, false, true, console)
         });
         if let Err(e) = &done
             && bare
@@ -531,10 +541,14 @@ fn main() -> Result<()> {
             strict,
             execute,
             console,
+            package,
+            working_dir,
+            manifest,
             title_args,
         } => {
             victory_hle::runtime::set_title_args(title_args);
-            run::run(&exe, unimplemented, strict, execute, console)
+            let places = run::Places { package, working_dir, manifest };
+            run::run(&exe, &places, unimplemented, strict, execute, console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),

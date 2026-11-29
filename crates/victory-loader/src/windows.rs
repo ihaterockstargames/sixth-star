@@ -104,9 +104,20 @@ pub fn load_title_dlls(
     cache_dir: &Path,
     wanted: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<(String, LoadedImage)>> {
+    load_title_dlls_in(main, &[title_dir], cache_dir, wanted)
+}
+
+/// [`load_title_dlls`] looking in each of `search` in order (a
+/// [`crate::LaunchLayout`]'s DLL search path): the first folder that has a
+/// DLL gives it.
+pub fn load_title_dlls_in(
+    main: &ImageInfo,
+    search: &[&Path],
+    cache_dir: &Path,
+    wanted: &dyn Fn(&str) -> bool,
+) -> Result<Vec<(String, LoadedImage)>> {
     let mut loaded = Vec::new();
-    let dirs = (title_dir, cache_dir);
-    map_imports(main, dirs, wanted, &mut HashSet::new(), &mut loaded)?;
+    map_imports(main, (search, cache_dir), wanted, &mut HashSet::new(), &mut loaded)?;
     Ok(loaded)
 }
 
@@ -120,15 +131,24 @@ pub fn load_title_dll(
     cache_dir: &Path,
     wanted: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<(String, LoadedImage)>> {
+    load_title_dll_in(name, &[title_dir], cache_dir, wanted)
+}
+
+/// [`load_title_dll`] looking in each of `search` in order.
+pub fn load_title_dll_in(
+    name: &str,
+    search: &[&Path],
+    cache_dir: &Path,
+    wanted: &dyn Fn(&str) -> bool,
+) -> Result<Vec<(String, LoadedImage)>> {
     let mut loaded = Vec::new();
-    let dirs = (title_dir, cache_dir);
-    map_dll(name, dirs, wanted, &mut HashSet::new(), &mut loaded)?;
+    map_dll(name, (search, cache_dir), wanted, &mut HashSet::new(), &mut loaded)?;
     Ok(loaded)
 }
 
 fn map_imports(
     info: &ImageInfo,
-    dirs: (&Path, &Path),
+    dirs: (&[&Path], &Path),
     wanted: &dyn Fn(&str) -> bool,
     seen: &mut HashSet<String>,
     loaded: &mut Vec<(String, LoadedImage)>,
@@ -141,16 +161,20 @@ fn map_imports(
 
 fn map_dll(
     name: &str,
-    dirs: (&Path, &Path),
+    dirs: (&[&Path], &Path),
     wanted: &dyn Fn(&str) -> bool,
     seen: &mut HashSet<String>,
     loaded: &mut Vec<(String, LoadedImage)>,
 ) -> Result<()> {
     let name = name.to_ascii_lowercase();
-    let path = dirs.0.join(&name);
-    if !seen.insert(name.clone()) || !wanted(&name) || !path.is_file() {
+    if seen.contains(&name) || !wanted(&name) {
         return Ok(());
     }
+    // The first search folder that has it.
+    let Some(path) = dirs.0.iter().map(|d| d.join(&name)).find(|p| p.is_file()) else {
+        return Ok(());
+    };
+    seen.insert(name.clone());
     let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let prepared = prepare(&original).with_context(|| format!("preparing {}", path.display()))?;
     let image = load(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;

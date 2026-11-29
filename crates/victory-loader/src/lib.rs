@@ -24,6 +24,7 @@
 #[cfg(windows)]
 mod console_insn;
 mod crash;
+pub mod layout;
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolve;
@@ -48,6 +49,7 @@ pub use crash::{
 };
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
+pub use layout::{LaunchLayout, LayoutError};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -60,7 +62,7 @@ pub use threads::disable_thread_calls;
 pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
 #[cfg(windows)]
 pub use windows::{
-    BindReport, LoadedImage, MissingImport, WithTitleDlls, load, load_title_dll, load_title_dlls,
+    BindReport, LoadedImage, MissingImport, WithTitleDlls, load, load_title_dll, load_title_dll_in, load_title_dlls, load_title_dlls_in,
 };
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.

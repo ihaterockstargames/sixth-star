@@ -4,6 +4,15 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+/// Where the title's package, working folder and manifest are, when they are
+/// not the executable's folder (`run --package`, `--working-dir`, `--manifest`).
+#[derive(Debug, Default)]
+pub struct Places {
+    pub package: Option<std::path::PathBuf>,
+    pub working_dir: Option<std::path::PathBuf>,
+    pub manifest: Option<std::path::PathBuf>,
+}
+
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
 
@@ -67,6 +76,7 @@ fn title_executable(given: &Path) -> Result<std::path::PathBuf> {
 #[cfg(windows)]
 pub fn run(
     exe: &Path,
+    places: &Places,
     unimplemented: Unimplemented,
     strict: bool,
     execute: bool,
@@ -130,11 +140,25 @@ pub fn run(
         HostPolicy::default()
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
-    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    // The package (manifest, `G:`, the title's data) and the DLL search path
+    // (the executable's folder, then the package) from `--package`,
+    // `--manifest`; without them all of it is the executable's folder.
+    let base = std::env::current_dir().context("the current folder")?;
+    let layout = victory_loader::LaunchLayout::resolve(
+        exe,
+        places.package.as_deref(),
+        places.working_dir.as_deref(),
+        places.manifest.as_deref(),
+        &base,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let title_dir = layout.package_root.as_path();
+    let search: Vec<&Path> = layout.dll_search.iter().map(std::path::PathBuf::as_path).collect();
+    if places.package.is_some() {
+        println!("package        {}", title_dir.display());
+    }
     // A missing manifest leaves id 0 and no storage quota.
-    let manifest =
-        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
-    let title = victory_hle::runtime::Title::from_manifest(&manifest);
+    let title = victory_hle::runtime::Title::from_manifest(&layout.manifest_text());
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
     println!(
         "title          {:08X}, storage {} ({} MB)",
@@ -158,10 +182,11 @@ pub fn run(
         Console::SeriesS => victory_hle::console::Console::SeriesS,
     });
     println!("console        {}", victory_hle::console::current().name());
-    let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
+    let dlls = victory_loader::load_title_dlls_in(image.info(), &search, &images, &wanted)?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
-        victory_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
+        let path = layout.find_dll(name).unwrap_or_else(|| title_dir.join(name));
+        victory_hle::runtime::set_image_path(dll.base(), &path);
     }
     let imported: Vec<&str> = image
         .info()
@@ -176,7 +201,7 @@ pub fn run(
             "{} not in {}, and neither the host nor VIctory provides {}: the package is \
              incomplete; copy every file of the package next to the executable",
             absent.join(", "),
-            title_dir.display(),
+            search.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(" or "),
             if absent.len() == 1 { "it" } else { "them" },
         );
         println!("missing dlls   {message}");
@@ -231,6 +256,11 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    // Only when asked for: the title kept the folder it was started in.
+    if let Some(dir) = &places.working_dir {
+        std::env::set_current_dir(&layout.working_dir)
+            .with_context(|| format!("entering the working directory {}", dir.display()))?;
+    }
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
@@ -238,7 +268,7 @@ pub fn run(
     diagnostics(&image, &cfg);
     let late = LateDlls {
         host: resolver.host.clone(),
-        title_dir: title_dir.to_owned(),
+        search: layout.dll_search.clone(),
         cache_dir: images,
         policy,
         mapped: std::sync::Mutex::new(dlls.clone()),
@@ -370,7 +400,8 @@ fn absent_title_dlls(
 #[cfg(windows)]
 struct LateDlls {
     host: victory_hle::HostPolicy,
-    title_dir: std::path::PathBuf,
+    /// Where title DLLs are looked for, in order ([`victory_loader::LaunchLayout`]).
+    search: Vec<std::path::PathBuf>,
     cache_dir: std::path::PathBuf,
     policy: victory_loader::UnimplementedPolicy,
     /// Every title DLL mapped so far, to bind new ones against.
@@ -399,12 +430,8 @@ impl LateDlls {
             let new = {
                 let mut mapped = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
                 let wanted = |dll: &str| title_dll(&self.host, dll) && image_named(dll).is_none();
-                let new = victory_loader::load_title_dll(
-                    file,
-                    &self.title_dir,
-                    &self.cache_dir,
-                    &wanted,
-                )?;
+                let search: Vec<&Path> = self.search.iter().map(std::path::PathBuf::as_path).collect();
+                let new = victory_loader::load_title_dll_in(file, &search, &self.cache_dir, &wanted)?;
                 let hle = victory_hle::HleResolver::new(self.host.clone());
                 let old = victory_loader::WithTitleDlls {
                     inner: &hle,
@@ -423,7 +450,10 @@ impl LateDlls {
                         dll.base()
                     );
                     show(name, dll.bind_imports(&resolver, self.policy)?);
-                    set_image_path(dll.base(), &self.title_dir.join(name));
+                    let path = self.search.iter().map(|d| d.join(name)).find(|p| p.is_file());
+                    if let Some(path) = path {
+                        set_image_path(dll.base(), &path);
+                    }
                 }
                 // Visible before their `DllMain`s run, which may load more.
                 mapped.extend(new.iter().cloned());
@@ -591,6 +621,6 @@ mod cpu_check_tests {
 }
 
 #[cfg(not(windows))]
-pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<()> {
+pub fn run(_: &Path, _: &Places, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<()> {
     anyhow::bail!("running titles requires Windows")
 }
