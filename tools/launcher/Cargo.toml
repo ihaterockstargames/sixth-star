@@ -1,0 +1,25 @@
+[package]
+name = "sixth-star-launcher"
+description = "A window that starts the Sixth Star runtime: the title to run, the console, the picture and the runtime's settings, from what this PC has."
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Built on its own, with its own lock file: the runtime's lock file is part of
+# its translator's cache key, so a dependency of the launcher must not change it.
+[workspace]
+
+[[bin]]
+name = "sixth-star-launcher"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts"] }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows = { version = "0.62", features = ["Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_SystemInformation"] }
+
+[profile.release]
+opt-level = 2
