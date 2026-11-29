@@ -55,11 +55,9 @@ pub fn init(default_level: &str) {
                 .with_writer(Lines::to(Box::new(file), "victory-log-file"))
         });
     let _ = tracing_subscriber::registry()
+        .with(rate_limit())
         .with(CAP)
         .with(filter)
-        .with(tracing_subscriber::filter::filter_fn(|meta| {
-            few(meta.is_event(), LevelFilter::from_level(*meta.level()) == LevelFilter::ERROR, std::ptr::from_ref(meta) as usize)
-        }))
         .with(
             tracing_subscriber::fmt::layer()
                 .with_target(true)
@@ -207,6 +205,17 @@ fn a_line_is_written_whole_by_the_thread() {
 /// and `VICTORY_LOG_ALL=1`, log every line.
 /// `event`: the callsite is an event; `error`: of the error level; `at`: the
 /// callsite's metadata (one per place in the code).
+/// The line limit, innermost: asked only for events the level filters let
+/// through. A dynamic filter, asked for every event: `filter_fn` answers once
+/// per callsite and has that cached as "always" (tracing-subscriber's
+/// `FilterFn::is_callsite_enabled`), after which `few` was never asked again
+/// and every line was written.
+fn rate_limit() -> impl tracing_subscriber::Layer<tracing_subscriber::Registry> {
+    tracing_subscriber::filter::dynamic_filter_fn(|meta, _| {
+        few(meta.is_event(), LevelFilter::from_level(*meta.level()) == LevelFilter::ERROR, std::ptr::from_ref(meta) as usize)
+    })
+}
+
 fn few(event: bool, error: bool, at: usize) -> bool {
     const FIRST: u32 = 20;
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -229,3 +238,4 @@ fn few(event: bool, error: bool, at: usize) -> bool {
     }
     false
 }
+

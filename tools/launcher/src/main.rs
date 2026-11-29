@@ -98,8 +98,13 @@ fn home() -> PathBuf {
     std::env::var_os("LOCALAPPDATA").map_or_else(|| PathBuf::from("."), PathBuf::from).join("sixth-star")
 }
 
+/// `launcher.json` beside the launcher when there is one (a portable setup,
+/// and the same file whichever program started the launcher: a packaged app
+/// sees `%LOCALAPPDATA%` redirected to a folder of its own), else in
+/// `%LOCALAPPDATA%\sixth-star`.
 fn settings_file() -> PathBuf {
-    home().join("launcher.json")
+    let beside = std::env::current_exe().ok().map(|exe| exe.with_file_name("launcher.json"));
+    beside.filter(|p| p.is_file()).unwrap_or_else(|| home().join("launcher.json"))
 }
 
 /// The runtime's settings that were measured best on an 8 GB card (the same
@@ -161,11 +166,23 @@ impl Settings {
         }
     }
 
+    /// The runtime chosen, else `sixth-star.exe` beside the launcher, else the
+    /// repository's own build (`target\release\sixth-star.exe` in a folder
+    /// above the launcher's, as when it is run from `tools\launcher\target`).
     fn runtime(&self) -> PathBuf {
-        if !self.runtime_exe.trim().is_empty() {
-            return PathBuf::from(self.runtime_exe.trim());
+        let chosen = PathBuf::from(self.runtime_exe.trim());
+        if !self.runtime_exe.trim().is_empty() && chosen.is_file() {
+            return chosen;
         }
-        std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("sixth-star.exe"))).unwrap_or_else(|| "sixth-star.exe".into())
+        let me = std::env::current_exe().unwrap_or_default();
+        let found = me.parent().map(|d| d.join("sixth-star.exe")).filter(|p| p.is_file()).or_else(|| {
+            me.ancestors().skip(2).map(|d| d.join("target").join("release").join("sixth-star.exe")).find(|p| p.is_file())
+        });
+        match found {
+            Some(p) => p,
+            None if !self.runtime_exe.trim().is_empty() => chosen,
+            None => me.with_file_name("sixth-star.exe"),
+        }
     }
 
     fn package_dir(&self) -> PathBuf {
@@ -580,7 +597,7 @@ impl App {
 
     fn folders_tab(&mut self, ui: &mut egui::Ui) {
         theme::row(ui, "Runtime", "The Sixth Star runtime.", |ui| {
-            path_control(ui, &mut self.s.runtime_exe, Pick::File("Runtime", &["exe"]), "sixth-star.exe beside this launcher", true);
+            path_control(ui, &mut self.s.runtime_exe, Pick::File("Runtime", &["exe"]), "Found on its own", true);
         });
         theme::row(ui, "Shader cache", "Shaders and pipelines prepared ahead. A fast drive helps.", |ui| {
             path_control(ui, &mut self.s.cache_dir, Pick::Folder, "Not chosen", false);
